@@ -7,6 +7,7 @@ Format                  | `format=argument`         | Model
 PyTorch                 | -                         | yolo26n.pt
 TorchScript             | `torchscript`             | yolo26n.torchscript
 ONNX                    | `onnx`                    | yolo26n.onnx
+ONNX-RKNN               | `onnx_rknn`               | yolo26n_onnx_rknn.onnx
 OpenVINO                | `openvino`                | yolo26n_openvino_model/
 TensorRT                | `engine`                  | yolo26n.engine
 CoreML                  | `coreml`                  | yolo26n.mlpackage
@@ -157,6 +158,15 @@ def export_formats():
             True,
             True,
             ["batch", "quantize", "nms", "dynamic"],
+            "base",
+        ],
+        [
+            "ONNX-RKNN",
+            "onnx_rknn",
+            "_onnx_rknn.onnx",
+            True,
+            False,
+            ["batch", "opset", "simplify", "fraction"],
             "base",
         ],
         [
@@ -682,7 +692,7 @@ class Exporter:
         if hasattr(model, "end2end"):
             model.end2end = self.args.nms is False
         if getattr(model, "end2end", False):
-            if fmt in {"rknn", "ncnn", "executorch", "paddle", "imx", "edgetpu", "qnn"}:
+            if fmt in {"rknn", "onnx_rknn", "ncnn", "executorch", "paddle", "imx", "edgetpu", "qnn"}:
                 # Disable the end2end branch for formats without top-k support
                 model.end2end = False
                 LOGGER.warning("This export format does not support end2end models, disabling the end2end branch.")
@@ -1061,7 +1071,22 @@ class Exporter:
         )
 
     @try_export
-    def export_onnx(self, prefix=colorstr("ONNX:")):  # noqa: B008
+    def export_onnx_rknn(self, prefix=colorstr("ONNX-RKNN:")):  # noqa: B008
+        """Export an RKNN-friendly ONNX: detection heads emit their pre-decode branches instead of one decoded tensor.
+
+        RKNN quantizes each output tensor with a single per-tensor scale, so mixing box pixels (0-640) with class
+        scores (0-1) in one tensor crushes the scores. Feeding these branches to RKNN-Toolkit2 keeps them apart.
+        Anchor decoding (and DFL integration, for heads that use it) then happens in the host postprocess.
+        """
+        from ultralytics.utils.export.onnx_rknn import onnx_rknn_wrapper
+
+        # Bind multi-branch forwards onto the head; self.model is already a deepcopy, so no restore is needed
+        onnx_rknn_wrapper(self.model)
+        # Own suffix so a plain `format=onnx` export of the same model is not silently overwritten
+        return self.export_onnx(prefix=prefix, output_file=self.file.with_name(f"{self.file.stem}_onnx_rknn.onnx"))
+
+    @try_export
+    def export_onnx(self, prefix=colorstr("ONNX:"), output_file=None):  # noqa: B008
         """Export YOLO model to ONNX format."""
         requirements = ["onnx>=1.16.1,<1.19.0" if self.args.format == "rknn" else "onnx>=1.12.0,<2.0.0"]
         if self.args.simplify or (self.args.format == "onnx" and self.args.quantize == 8 and not self.qat):
@@ -1082,8 +1107,11 @@ class Exporter:
         if self.args.nms:
             assert TORCH_1_13, f"'nms=True' ONNX export requires torch>=1.13 (found torch=={TORCH_VERSION})"
 
-        f = str(self.file.with_suffix(".onnx"))
-        output_names = ["output0", "output1"] if self.model.task == "segment" else ["output0"]
+        f = str(output_file) if output_file else str(self.file.with_suffix(".onnx"))
+        # Formats that split the head into multiple branches declare their own output names on the head
+        output_names = getattr(self.model.model[-1], "onnx_output_names", None) or (
+            ["output0", "output1"] if self.model.task == "segment" else ["output0"]
+        )
         dynamic = self.args.dynamic
         if dynamic:
             dynamic = {"images": {0: "batch", 2: "height", 3: "width"}}  # shape(1,3,640,640)
