@@ -3,23 +3,23 @@
 import os
 import platform
 import re
+import shutil
 import socket
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from math import isfinite
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from time import time
 
 from ultralytics.utils import (
     ENVIRONMENT,
     GIT,
     LOGGER,
-    PLATFORM_API_URL,
     PLATFORM_URL,
     PYTHON_VERSION,
     SETTINGS,
     TESTS_RUNNING,
-    Retry,
+    _sanitize_json_value,
     colorstr,
 )
 
@@ -28,39 +28,55 @@ _api_key = None
 _executor = ThreadPoolExecutor(max_workers=10)
 
 
+def _platform_client(max_retries):
+    """Return a Platform SDK client that follows redirects and retries POST requests."""
+    import httpx2
+
+    from ultralytics import Platform
+
+    return Platform(
+        api_key=_api_key,
+        base_url=PLATFORM_URL,
+        max_retries=max_retries,
+        retry_methods=("POST",),
+        http_client=httpx2.Client(follow_redirects=True),
+    )
+
+
 def slugify(text):
     """Convert text to URL-safe slug (e.g., 'My Project 1' -> 'my-project-1')."""
     if not text:
         return text
-    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9\s-]", "", str(text).lower()).replace(" ", "-")).strip("-")[:128]
+    return re.sub(r"[\s-]+", "-", re.sub(r"[^a-z0-9\s-]", "", str(text).lower())).strip("-")[:128].rstrip("-")
 
 
-def _interp_plot(plot, n=101):
-    """Interpolate plot curve data to n points to reduce storage size."""
+def _compact_plot(plot, n=101):
+    """Reduce plot data to what Platform renders so the completion payload stays bounded for any class count.
+
+    Platform draws the 100 confusion matrix classes with the most errors, and per-class curves up to 20 classes, else
+    only the mean.
+    """
     import numpy as np
 
-    if not plot.get("x") or not plot.get("y"):
-        return plot  # No interpolation needed (e.g., confusion_matrix)
+    if "matrix" in plot:  # normalized by column totals over all rows
+        m = np.array(plot["matrix"])
+        totals = m.sum(0)
+        if len(m) > 100:  # the last row and 99 classes with the most errors
+            seen = (totals + m.sum(1))[:-1]
+            errors = seen - 2 * m.diagonal()[:-1]
+            idx = np.append(np.sort(np.lexsort((-seen, -errors))[:99]), len(m) - 1)  # ties keep the most frequent
+            m, totals, plot = m[np.ix_(idx, idx)], totals[idx], {**plot, "classes": idx.tolist()}
+        return {**plot, "matrix": m.tolist(), "totals": totals.tolist()}
 
     x, y = np.array(plot["x"]), np.array(plot["y"])
-    if len(x) <= n:
-        return plot  # Already small enough
-
-    # New x values (101 points gives clean 0.01 increments: 0, 0.01, 0.02, ..., 1.0)
-    x_new = np.linspace(x[0], x[-1], n)
-
-    # Interpolate y values (handle both 1D and 2D arrays)
-    if y.ndim == 1:
-        y_new = np.interp(x_new, x, y)
-    else:
-        y_new = np.array([np.interp(x_new, x, yi) for yi in y])
-
-    # Also interpolate ap if present (for PR curves)
-    result = {**plot, "x": x_new.tolist(), "y": y_new.tolist()}
-    if "ap" in plot:
-        result["ap"] = plot["ap"]  # Keep AP values as-is (per-class scalars)
-
-    return result
+    if len(y) > 20:  # mean curve and AP only, so rows no longer map to classes
+        y = y.mean(0, keepdims=True)
+        plot = {k: v for k, v in plot.items() if k != "classes"}
+        if "ap" in plot:
+            plot["ap"] = np.mean(plot["ap"], 0, keepdims=True).tolist()
+    x_new = np.linspace(x[0], x[-1], n)  # 101 points gives clean 0.01 increments
+    y_new = np.array([np.interp(x_new, x, yi) for yi in y])
+    return {**plot, "x": x_new.round(6).tolist(), "y": y_new.round(6).tolist()}  # Platform stores 6 decimals
 
 
 def _validation_payload(image_metrics, sample_limit=5_000, extremes_limit=100):
@@ -82,61 +98,31 @@ def _validation_payload(image_metrics, sample_limit=5_000, extremes_limit=100):
     }
 
 
-def _sanitize_json_value(value):
-    """Replace non-finite floats in payloads with None so requests JSON encoding succeeds."""
-    if isinstance(value, dict):
-        return {k: _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(v) for v in value]
-    if isinstance(value, float):
-        return value if isfinite(value) else None  # avoid "Out of range float values are not JSON compliant" warnings
-    return value
-
-
 def _send(event, data, project, name, model_id=None, retry=2, timeout=30):
-    """Send event to Platform endpoint with retry logic."""
+    """Send a training event using the SDK's retry policy."""
+    global _api_key
     if not _api_key:
         return None
-    import requests  # scoped as slow import
+    from ultralytics import APIError
 
-    payload = {"event": event, "data": _sanitize_json_value(data)}
-    if model_id:
-        payload["modelId"] = model_id
-    else:
-        payload.update(project=project, name=name)
-
-    def send_once():
-        global _api_key
-        r = requests.post(
-            f"{PLATFORM_API_URL}/training/metrics",
-            json=payload,
-            headers={"Authorization": f"Bearer {_api_key}"},
-            timeout=timeout,
-        )
-        if 400 <= r.status_code < 500 and r.status_code not in {408, 429}:
-            try:
-                msg = r.json().get("error", r.reason)
-            except Exception:
-                msg = r.reason
-            # Only 401 is credential-scoped; 403/404 concern one run and must not disable the process.
-            if r.status_code == 401:
-                _api_key = None
-            # A console_output failure must not be logged: ConsoleLogger flushes the warning back as the
-            # next chunk, which fails again. 401 is safe — the cleared key short-circuits _send.
-            if event != "console_output" or r.status_code == 401:
-                LOGGER.warning(f"{PREFIX}{msg}")
-            return None  # Don't retry client errors (except 408 timeout, 429 rate limit)
-        r.raise_for_status()
-        return r.json()
-
-    # Same loop as above, so a console_output send stays silent at every level — including Retry's
-    # per-attempt warning. It must still retry: _flush_buffer clears the buffer before calling us.
-    quiet = event == "console_output"
+    identity = {"model_id": model_id} if model_id else {"project": project, "name": name}
     try:
-        return Retry(times=retry, delay=1, verbose=not quiet)(send_once)()
-    except Exception as e:
-        if not quiet:
-            LOGGER.debug(f"{PREFIX}Failed to send {event}: {e}")
+        with _platform_client(retry - 1) as client:
+            response = client.training.metrics(
+                event=event, data=_sanitize_json_value(data), timeout=timeout, **identity
+            )
+        return response if isinstance(response, dict) else None
+    except Exception as error:
+        if isinstance(error, APIError) and error.status_code == 401:
+            if os.getenv("ALPHA_JOB_ID"):  # a cloud run without a valid key can only end
+                return {"cancelled": True}
+            _api_key = None
+        # Console errors must not generate another console event; clearing the key makes 401 safe to log.
+        if event != "console_output" or not _api_key:
+            detail = f"HTTP {error.status_code}" if isinstance(error, APIError) else str(error)
+            LOGGER.warning(f"{PREFIX}Failed to send {event}: {detail}")
+        if event == "training_started" and model_id and isinstance(error, APIError) and error.status_code == 404:
+            return {}  # {} marks a missing model, seen only by the resume lookup in on_pretrain_routine_start
         return None
 
 
@@ -154,48 +140,42 @@ def _handle_control_response(trainer, ctx, response):
         LOGGER.info(f"{PREFIX}Training cancelled from Platform ⚠️")
 
 
-def _upload_model(model_path, project, name, progress=False, retry=1, model_id=None, run_id=None):
-    """Publish a model checkpoint to its configured Platform storage location."""
+def _upload_file(file_path, project, name, progress=False, retry=1, model_id=None, run_id=None, visual=False):
+    """Publish a training file to its configured Platform storage location."""
     from ultralytics.utils.uploads import safe_upload
 
     if not _api_key:
         return None
-    model_path = Path(model_path)
-    if not model_path.exists():
-        LOGGER.warning(f"{PREFIX}Model file not found: {model_path}")
+    file_path = Path(file_path)
+    if not file_path.exists():
+        LOGGER.warning(f"{PREFIX}File not found: {file_path}")
         return None
-    model_size = model_path.stat().st_size
-    if os.getenv("PLATFORM_API_URL"):
-        return {"modelPath": str(model_path.resolve()), "modelSize": model_size}
-    import requests  # scoped as slow import
+    file_size = file_path.stat().st_size
+    from ultralytics import APIError
 
-    # Get signed upload URL from Platform (server sanitizes filename for storage safety)
-    @Retry(times=3, delay=2)
-    def get_signed_url():
-        payload = {"filename": model_path.name}
-        if model_id:
-            payload["modelId"] = model_id  # Direct lookup avoids slug mismatch from auto-increment
-        else:
-            payload.update(project=project, name=name)
-        if run_id:
-            payload["runId"] = run_id
-        r = requests.post(
-            f"{PLATFORM_API_URL}/models/upload",
-            json=payload,
-            headers={"Authorization": f"Bearer {_api_key}"},
-            timeout=30,
-        )
-        r.raise_for_status()
-        return r.json()
+    identity = {"model_id": model_id} if model_id else {"project": project, "name": name}
+    if run_id:
+        identity["run_id"] = run_id
 
     try:
-        data = get_signed_url()
-    except Exception as e:
-        LOGGER.warning(f"{PREFIX}Failed to get upload URL: {e}")
+        with _platform_client(2) as client:
+            data = client.models.upload_checkpoint(
+                filename=file_path.name, size=file_size if visual else None, timeout=30, **identity
+            )
+        if not isinstance(data, dict):
+            raise TypeError("Invalid Platform upload response")
+    except Exception as error:
+        detail = f"HTTP {error.status_code}" if isinstance(error, APIError) else str(error)
+        LOGGER.warning(f"{PREFIX}Failed to get upload URL: {detail}")
         return None
 
-    # Upload to GCS using safe_upload with retry logic and optional progress bar
-    if safe_upload(file=model_path, url=data["uploadUrl"], retry=retry, progress=progress):
+    headers = {"Content-Type": "image/avif"} if visual else None
+    timeout = 30 if visual else 600  # a stalled image upload must not hold the GPU at the end of training
+    if safe_upload(
+        file=file_path, url=data["uploadUrl"], headers=headers, retry=retry, timeout=timeout, progress=progress
+    ):
+        if visual:
+            return file_path.name
         gcs_path = data.get("gcsPath")
         if gcs_path and run_id:
             saved = _send(
@@ -210,15 +190,14 @@ def _upload_model(model_path, project, name, progress=False, retry=1, model_id=N
                 model_id,
                 timeout=90,
             )
-            return {"modelPath": gcs_path, "modelSize": model_size} if saved else None
-        return {"modelPath": gcs_path, "modelSize": model_size}
+            if not saved or saved.get("cancelled"):  # a trashed model answers `cancelled` without storing it
+                return None
+        return {"modelPath": gcs_path, "modelSize": file_size}
     return None
 
 
 def _get_environment_info():
     """Collect comprehensive environment info using existing ultralytics utilities."""
-    import shutil
-
     import psutil
     import torch
 
@@ -238,7 +217,6 @@ def _get_environment_info():
         "pythonExecutable": sys.executable,
         "cpuCount": os.cpu_count() or 0,
         "cpu": get_cpu_info(),
-        "command": " ".join(sys.argv),
         "totalRamGb": round(memory.total / (1 << 30), 1),  # Total RAM in GB
         "totalDiskGb": round(disk_usage.total / (1 << 30), 1),  # Total disk in GB
     }
@@ -269,15 +247,54 @@ def _get_environment_info():
 
 
 def _get_project_name(trainer):
-    """Get slugified project and name from trainer args."""
+    """Get slugified project and raw run name from trainer args; Platform derives the model slug from the name.
+
+    A local save directory names the project by its last folder with a usable name, so a path never becomes a Platform
+    project name.
+    """
     raw = str(trainer.args.project)
+    path = PureWindowsPath(raw)  # reads both separators and drive letters on any OS
+    if path.anchor or raw.startswith(("~", ".")) or "\\" in raw:  # a local path, not `username/project`
+        raw = next((part for part in reversed(path.parts) if slugify(part)), raw)
     parts = raw.split("/", 1)
     project = f"{parts[0]}/{slugify(parts[1].replace('/', '-'))}" if len(parts) == 2 else slugify(raw)
-    return project, slugify(str(trainer.args.name or "train"))
+    return project, str(trainer.args.name or "train")
+
+
+def _get_training_gpus(trainer):
+    """Return the NVML indices (torch indices on ROCm) of the GPUs a run trains on, so a shared host reports only them.
+
+    Trainer CUDA indices are torch indices, which map to NVML ids through CUDA_VISIBLE_DEVICES on NVIDIA. Non-CUDA
+    training reports no GPUs, and an NVIDIA CUDA_VISIBLE_DEVICES of GPU UUIDs, which has no index mapping, reports every
+    GPU.
+    """
+    if trainer.device.type != "cuda":
+        return []
+    import torch
+
+    indices = [int(x) for x in trainer.args.device.split(",") if x.isdigit()] or [trainer.device.index]
+    visible = [x for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").replace(" ", "").split(",") if x]
+    if not visible or torch.version.hip:
+        return indices
+    ids = [visible[i] for i in indices]
+    return [int(x) for x in ids] if all(x.isdigit() for x in ids) else None
+
+
+def _get_system_metrics(trainer):
+    """Sample the run's system logger without making optional host monitoring a training dependency."""
+    ctx = trainer.platform
+    try:
+        if not ctx["system_logger"]:
+            from ultralytics.utils.logger import SystemLogger
+
+            ctx["system_logger"] = SystemLogger(all_drives=True, gpus=_get_training_gpus(trainer))
+        return ctx["system_logger"].get_metrics(rates=True)
+    except Exception:
+        return None
 
 
 def on_pretrain_routine_start(trainer):
-    """Initialize Platform logging at training start."""
+    """Initialize Platform logging at training start, continuing the recorded Platform model when resuming."""
     global _api_key
     if TESTS_RUNNING or not trainer.args.project:
         return
@@ -293,6 +310,7 @@ def on_pretrain_routine_start(trainer):
     project, name = _get_project_name(trainer)
     LOGGER.info(f"{PREFIX}Streaming training metrics to Platform")
 
+    from ultralytics.utils.checks import normalize_platform_uri
     from ultralytics.utils.logger import ConsoleLogger
 
     # Single dict for all platform callback state
@@ -301,6 +319,7 @@ def on_pretrain_routine_start(trainer):
         "run_id": None,
         "last_upload": time(),
         "checkpoint_upload": None,
+        "visual_upload": None,
         "cancelled": False,
         "console_logger": None,
         "system_logger": None,
@@ -333,33 +352,37 @@ def on_pretrain_routine_start(trainer):
     # Collect environment info (W&B-style metadata)
     environment = _get_environment_info()
 
-    # Build trainArgs - callback runs before get_dataset() so args.data is still original (e.g., ul:// URIs)
-    # Note: model_info is sent later in on_fit_epoch_end (epoch 0) when the model is actually loaded
-    train_args = {k: str(v) for k, v in vars(trainer.args).items()}
+    # Auto-spawned DDP workers train from the local cache but report the dataset URI from the launcher.
+    train_args = vars(trainer.args)
+    source = normalize_platform_uri(trainer.source_data)
+    if isinstance(source, str) and source.startswith("ul://"):
+        train_args = {**train_args, "data": source}
+    data = {
+        "trainArgs": train_args,
+        "epochs": trainer.epochs,
+        "device": str(trainer.device),
+        "environment": environment,
+        "system": _get_system_metrics(trainer),
+    }
+    record = Path(trainer.save_dir) / "platform_model_id.txt"  # resume continues the Platform model recorded here
+    model_id = record.read_text() if trainer.args.resume and record.exists() else None
 
     # Send synchronously to get modelId for subsequent webhooks (critical, more retries)
-    response = _send(
-        "training_started",
-        {
-            "trainArgs": train_args,
-            "epochs": trainer.epochs,
-            "device": str(trainer.device),
-            "environment": environment,
-        },
-        project,
-        name,
-        retry=4,
-    )
+    response = _send("training_started", data, project, name, model_id=model_id, retry=4)
+    if model_id and (response == {} or (response and response.get("cancelled"))):  # model gone or ended, track as new
+        response = _send("training_started", data, project, name, retry=4)
     if response and response.get("modelId"):
+        record.write_text(response["modelId"])
         ctx["model_id"] = response["modelId"]
         ctx["run_id"] = response.get("runId")
-        # Server returns actual slug (may differ from requested name due to auto-increment, e.g. "train" → "train-2")
-        if response.get("modelSlug"):
-            ctx["model_slug"] = response["modelSlug"]
-            url = f"{PLATFORM_URL}/{project}/{ctx['model_slug']}"
-            LOGGER.info(f"{PREFIX}View model at {url}")
+        # Server resolves the owner, project and final slug (e.g. "train" → "train-2") into the model link
+        ctx["model_url"] = response.get("modelUrl")
+        if ctx["model_url"]:
+            LOGGER.info(f"{PREFIX}View model at {ctx['model_url']}")
         ctx["console_logger"].start_capture()  # only now: the run is tracked and model_id is known
         # Note: trainer.stop is set in on_pretrain_routine_end (after _setup_train resets it)
+        _handle_control_response(trainer, ctx, response)
+    elif response and response.get("cancelled") and os.getenv("ALPHA_JOB_ID"):  # a refused cloud run ends here
         _handle_control_response(trainer, ctx, response)
     else:
         LOGGER.warning(f"{PREFIX}Training will not be tracked on Platform")
@@ -372,6 +395,8 @@ def on_pretrain_routine_end(trainer):
     if ctx and ctx["cancelled"]:
         LOGGER.info(f"{PREFIX}Training cancelled from Platform before starting ✅")
         trainer.stop = True
+        if not ctx["model_id"]:
+            trainer.platform = None  # refused before creation; nothing to upload or complete
 
 
 def on_fit_epoch_end(trainer):
@@ -382,13 +407,20 @@ def on_fit_epoch_end(trainer):
 
     project, name = _get_project_name(trainer)
     metrics = {**trainer.label_loss_items(trainer.tloss, prefix="train"), **trainer.metrics}
+    first_epoch = trainer.epoch == 0
+    # Initial training batch plots this run saved (fewer than 3 if plots=False, epoch 0 is short, or a plot failed)
+    visual_files = (
+        [p for i in range(3) if (p := trainer.save_dir / f"train_batch{i}.jpg") in trainer.plots]
+        if first_epoch and ctx["run_id"]
+        else []
+    )
 
     if trainer.optimizer and trainer.optimizer.param_groups:
         metrics["lr"] = trainer.optimizer.param_groups[0]["lr"]
 
     # Extract model info at epoch 0 (sent as separate field, not in metrics)
     model_info = None
-    if trainer.epoch == 0:
+    if first_epoch:
         try:
             from ultralytics.utils.torch_utils import model_info_for_loggers
 
@@ -401,21 +433,10 @@ def on_fit_epoch_end(trainer):
         except Exception:
             pass
 
-    # Get system metrics (cache SystemLogger in platform context for efficiency)
-    system = {}
-    try:
-        if not ctx["system_logger"]:
-            from ultralytics.utils.logger import SystemLogger
-
-            ctx["system_logger"] = SystemLogger(all_drives=True)
-        system = ctx["system_logger"].get_metrics(rates=True)
-    except Exception:
-        pass
-
     payload = {
         "epoch": trainer.epoch,
         "metrics": metrics,
-        "system": system,
+        "system": _get_system_metrics(trainer),
         "fitness": trainer.fitness,
         "best_fitness": trainer.best_fitness,
     }
@@ -424,32 +445,71 @@ def on_fit_epoch_end(trainer):
 
     def _send_and_check_cancel():
         """Send epoch_end and check response for cancellation (runs in background thread)."""
+        if visual_files:
+            try:
+                from PIL import Image
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    visuals = []
+                    for f in visual_files:
+                        avif = Path(tmp) / f"{f.stem}.avif"
+                        with Image.open(f) as im:
+                            im.save(avif, "AVIF", quality=70)  # Platform image standard, needs Pillow>=11.3
+                        if _upload_file(
+                            avif, project, name, model_id=ctx["model_id"], run_id=ctx["run_id"], visual=True
+                        ):
+                            visuals.append(avif.name)
+                if visuals:
+                    payload["visuals"] = visuals
+            except Exception as e:  # optional visuals never block epoch metrics or the end of training
+                LOGGER.warning(f"{PREFIX}Training visuals not uploaded: {e}")
         response = _send("epoch_end", payload, project, name, ctx["model_id"], retry=1)
         _handle_control_response(trainer, ctx, response)
 
-    _executor.submit(_send_and_check_cancel)
+    upload = _executor.submit(_send_and_check_cancel)
+    if first_epoch:
+        ctx["visual_upload"] = upload
 
 
 def on_model_save(trainer):
-    """Upload model checkpoint (rate limited to every 15 min)."""
+    """Upload the checkpoint when it has changed (rate limited to every 15 min)."""
     ctx = getattr(trainer, "platform", None)
-    if not ctx:
+    if not ctx or not _api_key:
         return
-    # Rate limit to every 15 minutes (900 seconds)
-    if time() - ctx["last_upload"] < 900:
-        return
-    if ctx["checkpoint_upload"] and not ctx["checkpoint_upload"].done():
+    if time() - ctx["last_upload"] < 900 or (ctx["checkpoint_upload"] and not ctx["checkpoint_upload"].done()):
         return
 
     model_path = trainer.best if trainer.best and Path(trainer.best).exists() else trainer.last
     if not model_path:
         return
+    model_path = Path(model_path)
 
+    # Upload a private copy: the trainer rewrites the checkpoint in place (the next save, then final_eval's
+    # strip_optimizer) while the background upload reads it, which sent truncated or empty files
     project, name = _get_project_name(trainer)
-    ctx["checkpoint_upload"] = _executor.submit(
-        _upload_model, model_path, project, name, model_id=ctx["model_id"], run_id=ctx["run_id"]
-    )
-    ctx["last_upload"] = time()
+    ctx["last_upload"] = time()  # a skipped or failed upload waits out the interval too
+    tmp = None
+
+    def upload_snapshot():
+        """Upload the private copy and record the checkpoint Platform now holds."""
+        if _upload_file(snapshot, project, name, model_id=ctx["model_id"], run_id=ctx["run_id"]):
+            ctx["checkpoint"] = checkpoint
+
+    try:
+        stat = model_path.stat()
+        checkpoint = (model_path, stat.st_mtime_ns, stat.st_size)
+        if checkpoint == ctx.get("checkpoint"):
+            return  # Platform already holds this file
+        tmp = tempfile.mkdtemp()
+        snapshot = shutil.copyfile(model_path, Path(tmp) / model_path.name)
+        upload = _executor.submit(upload_snapshot)
+    except (OSError, RuntimeError) as e:  # a full temp volume or a closed executor skips the upload, not training
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        LOGGER.warning(f"{PREFIX}Checkpoint not uploaded: {e}")
+        return
+    upload.add_done_callback(lambda _: shutil.rmtree(tmp, ignore_errors=True))
+    ctx["checkpoint_upload"] = upload
 
 
 def on_train_end(trainer):
@@ -464,17 +524,18 @@ def on_train_end(trainer):
         LOGGER.info(f"{PREFIX}Uploading partial results for cancelled training")
 
     # Stop console capture
-    if ctx["console_logger"]:
-        ctx["console_logger"].stop_capture()
-        ctx["console_logger"] = None
+    ctx["console_logger"].stop_capture()
+    if ctx["visual_upload"]:
+        ctx["visual_upload"].result()
 
-    # Upload best model (blocking with progress bar to ensure it completes)
+    # Upload best.pt, or last.pt when save=False never wrote best.pt (blocking with progress bar to ensure it completes)
     artifact = None
-    if trainer.best and Path(trainer.best).exists():
+    model_path = trainer.best if trainer.best and Path(trainer.best).exists() else trainer.last
+    if model_path and Path(model_path).exists():
         if ctx["checkpoint_upload"]:
             ctx["checkpoint_upload"].result()
-        artifact = _upload_model(
-            trainer.best,
+        artifact = _upload_file(
+            model_path,
             project,
             name,
             progress=True,
@@ -490,10 +551,15 @@ def on_train_end(trainer):
     for info in getattr(trainer, "plots", {}).values():
         if info.get("data") and info["data"].get("type"):
             plots_by_type[info["data"]["type"]] = info["data"]
-    for info in getattr(getattr(trainer, "validator", None), "plots", {}).values():
+    for info in reversed(getattr(getattr(trainer, "validator", None), "plots", {}).values()):
         if info.get("data") and info["data"].get("type"):
             plots_by_type.setdefault(info["data"]["type"], info["data"])  # Don't overwrite trainer plots
-    plots = [_interp_plot(p) for p in plots_by_type.values()]  # Interpolate curves to reduce size
+    # Curve rows only cover classes with val labels: send their model class indices when any class is missing
+    if pr := plots_by_type.get("pr_curve"):
+        classes = [int(c) for c in trainer.validator.metrics.ap_class_index]
+        if len(classes) < len(trainer.validator.names):
+            plots_by_type["pr_curve"] = {**pr, "classes": classes}
+    plots = [_compact_plot(p) for p in plots_by_type.values()]
 
     # Get class names
     names = getattr(getattr(trainer, "validator", None), "names", None) or (trainer.data or {}).get("names")
@@ -524,8 +590,8 @@ def on_train_end(trainer):
         ctx["model_id"],
         retry=4,  # Critical, more retries
     )
-    url = f"{PLATFORM_URL}/{project}/{ctx.get('model_slug', name)}"
-    LOGGER.info(f"{PREFIX}View results at {url}")
+    if ctx.get("model_url"):
+        LOGGER.info(f"{PREFIX}View results at {ctx['model_url']}")
 
 
 callbacks = {
@@ -534,4 +600,5 @@ callbacks = {
     "on_fit_epoch_end": on_fit_epoch_end,
     "on_model_save": on_model_save,
     "on_train_end": on_train_end,
+    "teardown": lambda trainer: (ctx := getattr(trainer, "platform", None)) and ctx["console_logger"].stop_capture(),
 }

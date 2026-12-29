@@ -1,14 +1,14 @@
 ---
 comments: true
-description: Discover SAM 3, Meta's Segment Anything Model with Promptable Concept Segmentation that detects every instance of a text or image-exemplar concept across images and videos.
-keywords: SAM 3, Segment Anything 3, SAM3, SAM-3, concept segmentation, text prompt segmentation, open-vocabulary segmentation, zero-shot segmentation, instance segmentation, real-time segmentation, video segmentation, image segmentation, SAM 3 vs YOLO, SAM 3 vs SAM 2, SA-Co dataset, Meta, Ultralytics
+description: SAM 3 and SAM 3.1 are Meta's Segment Anything Models for Promptable Concept Segmentation, finding every instance of a text or exemplar concept in images and video.
+keywords: SAM 3, SAM 3.1, Segment Anything 3, SAM3, SAM3.1, SAM-3, Object Multiplex, concept segmentation, text prompt segmentation, open-vocabulary segmentation, zero-shot segmentation, instance segmentation, real-time segmentation, video segmentation, image segmentation, SAM 3 vs YOLO, SAM 3 vs SAM 2, SA-Co dataset, Meta, Ultralytics
 ---
 
 # SAM 3: Segment Anything with Concepts
 
 ![SAM 3 promptable concept segmentation overview](https://cdn.ul.run/i/48018c7df06e1f5b500ba441da1f22ec.avif)
 
-**SAM 3** (Segment Anything Model 3) is Meta's released foundation model for **Promptable Concept Segmentation (PCS)**. Building upon [SAM 2](sam-2.md), SAM 3 introduces a fundamentally new capability: detecting, segmenting, and tracking **all instances** of a visual concept specified by text prompts, image exemplars, or both. Unlike previous SAM versions that segment single objects per prompt, SAM 3 can find and segment every occurrence of a concept appearing anywhere in images or videos, aligning with open-vocabulary goals in modern [instance segmentation](https://www.ultralytics.com/glossary/instance-segmentation).
+**SAM 3** ([Segment Anything Model 3](https://www.ultralytics.com/blog/exploring-sam-3-meta-ais-new-segment-anything-model)) is Meta's [foundation model](https://www.ultralytics.com/glossary/foundation-model) for **Promptable Concept Segmentation (PCS)**. Building upon [SAM 2](sam-2.md), SAM 3 introduces a new capability: detecting, segmenting, and tracking **all instances** of a visual concept specified by text prompts, image exemplars, or both. Unlike previous SAM versions that segment single objects per prompt, SAM 3 can find and segment every occurrence of a concept appearing anywhere in images or videos, aligning with open-vocabulary goals in modern [instance segmentation](https://www.ultralytics.com/glossary/instance-segmentation).
 
 <p align="center">
   <br>
@@ -21,23 +21,25 @@ keywords: SAM 3, Segment Anything 3, SAM3, SAM-3, concept segmentation, text pro
   <strong>Watch:</strong> How to Use Meta Segment Anything 3 with Ultralytics | Text-Prompt Segmentation on Images & Videos
 </p>
 
-SAM 3 is fully integrated into the `ultralytics` package, providing native support for concept segmentation with text prompts, image exemplar prompts, and video tracking.
+SAM 3 is fully integrated into the `ultralytics` package, providing native support for concept segmentation with text prompts, image exemplar prompts, and video tracking. The newer [SAM 3.1](#sam-31) checkpoint is supported for image prediction.
 
 ## Overview
 
-SAM 3 achieves a **2× performance gain** over existing systems in Promptable Concept Segmentation while maintaining and improving SAM 2's capabilities for interactive [visual segmentation](../tasks/segment.md). The model excels at open-vocabulary segmentation, allowing users to specify concepts using simple noun phrases (e.g., "yellow school bus", "striped cat") or by providing example images of the target object. These capabilities complement production-ready pipelines that rely on streamlined [predict](../modes/predict.md) and [track](../modes/track.md) workflows.
+[![Compare SAM, SAM 2 and SAM 3 in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultralytics/notebooks/blob/main/notebooks/inference-with-meta-sam-and-sam2-using-ultralytics-python-package.ipynb)
+
+SAM 3 achieves a **2× performance gain** over existing systems in Promptable Concept Segmentation while maintaining and improving SAM 2's capabilities for interactive [visual segmentation](../tasks/segment.md). The model excels at open-vocabulary segmentation, allowing users to specify concepts using simple noun phrases (e.g., "yellow school bus", "striped cat") or by providing example images of the target object. In Ultralytics, SAM 3 runs through [predict](../modes/predict.md) mode, with dedicated video predictors for tracking.
 
 ![SAM 3 text-prompt segmentation examples](https://cdn.ul.run/i/d484414be765e8fb2e05c15a96cccdc5.avif)
 
 ### What is Promptable Concept Segmentation (PCS)?
 
-The PCS task takes a **concept prompt** as input and returns segmentation masks with unique identities for **all matching object instances**. Concept prompts can be:
+The [PCS task](https://www.ultralytics.com/blog/understanding-promptable-concept-segmentation) takes a **concept prompt** as input and returns segmentation masks with unique identities for **all matching object instances**. Concept prompts can be:
 
 - **Text**: Simple noun phrases like "red apple" or "person wearing a hat", similar to [zero-shot learning](https://www.ultralytics.com/glossary/zero-shot-learning)
 - **Image exemplars**: Bounding boxes around example objects (positive or negative) for fast generalization
 - **Combined**: Both text and image exemplars together for precise control
 
-This differs from traditional visual prompts (points, boxes, masks) which segment only a single specific object instance, as popularized by the original [SAM family](../models/sam.md).
+This differs from traditional visual prompts (points, boxes, masks) which segment only a single specific object instance, as popularized by the original [SAM family](sam.md).
 
 ### Key Performance Metrics
 
@@ -53,6 +55,23 @@ This differs from traditional visual prompts (points, boxes, masks) which segmen
 
 For context on model metrics and trade-offs in production, see [model evaluation insights](../guides/model-evaluation-insights.md) and [YOLO performance metrics](../guides/yolo-performance-metrics.md).
 
+## SAM 3.1
+
+[SAM 3.1](https://github.com/facebookresearch/sam3/blob/main/RELEASE_SAM3p1.md), released by Meta on March 27, 2026, is a new SAM 3 checkpoint that adds **Object Multiplex**, a shared-memory approach to multi-object video tracking. Instead of processing every tracked object independently, SAM 3.1 groups objects into fixed-capacity buckets and processes them jointly, which Meta reports as a **~7× speedup** at 128 objects on a single H100 GPU. The image detector and the interactive point-prompt head keep the SAM 3 architecture.
+
+| Benchmark                         | Metric | SAM 3    | SAM 3.1  |
+| --------------------------------- | ------ | -------- | -------- |
+| SA-Co/VEval SA-V (test)           | cgF1   | 30.3     | **30.5** |
+| SA-Co/VEval YT-Temporal-1B (test) | cgF1   | 50.8     | **52.9** |
+| SA-Co/VEval SmartGlasses (test)   | cgF1   | **36.4** | 36.3     |
+| MOSEv1 (val)                      | J&F    | 78.4     | **79.6** |
+| DAVIS17 (val)                     | J&F    | 92.2     | **92.7** |
+| SA-V (test)                       | J&F    | 84.4     | **85.1** |
+| YTVOS19 (val)                     | G      | **89.7** | 89.3     |
+| MOSEv2 (val)                      | J&Ḟ    | 60.3     | **62.3** |
+
+Ultralytics loads the SAM 3.1 checkpoint (`sam3.1_multiplex.pt`) into the SAM 3 image predictors: `SAM("sam3.1_multiplex.pt")` for point and box prompts, and `SAM3SemanticPredictor` for text and exemplar prompts. Object Multiplex video tracking is not supported yet, so keep using `sam3.pt` with `SAM3VideoPredictor` and `SAM3VideoSemanticPredictor`.
+
 ## Architecture
 
 SAM 3 consists of a **detector** and **tracker** that share a Perception Encoder (PE) vision backbone. This decoupled design avoids task conflicts while enabling both image-level detection and video-level tracking, with an interface compatible with Ultralytics [Python usage](../usage/python.md) and [CLI usage](../usage/cli.md).
@@ -66,10 +85,9 @@ SAM 3 consists of a **detector** and **tracker** that share a Perception Encoder
     - Novel **presence head** that decouples recognition ("what") from localization ("where")
     - Mask head for generating instance segmentation masks
 
-- **Tracker**: Memory-based video segmentation inherited from [SAM 2](sam-2.md)
+- **Tracker**: Memory-based video segmentation inherited from SAM 2
     - Prompt encoder, mask decoder, memory encoder
     - Memory bank for storing object appearance across frames
-    - Temporal disambiguation aided by techniques like a [Kalman filter](../reference/trackers/utils/kalman_filter.md) in multi-object settings
 
 - **Presence Token**: A learned global token that predicts whether the target concept is present in the image/frame, improving detection by separating recognition from localization.
 
@@ -108,10 +126,10 @@ The **SA-Co evaluation benchmark** contains **214K unique phrases** across **126
 
 SAM 3's scalable human- and model-in-the-loop data engine achieves **2× annotation throughput** through:
 
-1. **AI Annotators**: [Llama](https://arxiv.org/abs/2302.13971) based models propose diverse noun phrases including hard negatives
-2. **AI Verifiers**: Fine-tuned [multimodal LLMs](https://ai.google.dev/gemini-api/docs) verify mask quality and exhaustivity at near-human performance
+1. **AI Annotators**: [Llama](https://arxiv.org/abs/2302.13971)-based models propose diverse noun phrases, including [hard negatives](https://www.ultralytics.com/glossary/hard-negative-mining)
+2. **AI Verifiers**: Fine-tuned [multimodal LLMs](https://www.ultralytics.com/glossary/vision-language-model-vlm) verify mask quality and exhaustivity at near-human performance
 3. **Active Mining**: Focuses human effort on challenging failure cases where AI struggles
-4. **Ontology-Driven**: Leverages a large ontology grounded in [Wikidata](https://www.wikidata.org/wiki/Wikidata:Main_Page) for concept coverage
+4. **Ontology-Driven**: Uses a large ontology grounded in [Wikidata](https://www.wikidata.org/wiki/Wikidata:Main_Page) for concept coverage
 
 ## Installation
 
@@ -124,6 +142,8 @@ pip install -U ultralytics
 !!! warning "SAM 3 Model Weights Required"
 
     Unlike other Ultralytics models, SAM 3 weights (`sam3.pt`) are **not automatically downloaded**. You must first request access for the model weights on the [SAM 3 model page on Hugging Face](https://huggingface.co/facebook/sam3) and then, once approved, download `sam3.pt` from that page. Place the downloaded `sam3.pt` file in your working directory or specify the full path when loading the model.
+
+    [SAM 3.1](#sam-31) weights (`sam3.1_multiplex.pt`) are gated the same way on the [SAM 3.1 model page](https://huggingface.co/facebook/sam3.1). Pass `sam3.1_multiplex.pt` anywhere the image examples below use `sam3.pt`.
 
 !!! warning "`TypeError: 'SimpleTokenizer' object is not callable`"
 
@@ -253,6 +273,8 @@ SAM 3 supports both Promptable Concept Segmentation (PCS) and Promptable Visual 
 
 ### Video Concept Segmentation
 
+`SAM3VideoPredictor` and `SAM3VideoSemanticPredictor` track one video per call, so pass a single video file or a list of frames as `source` and loop over your videos in your own code. A stream, an image folder, or a folder, glob or `.txt` file list with several videos raises `ValueError: Pass a video file or a list of frames, e.g. source=sorted(glob.glob('dir/*.jpg'))`.
+
 #### Track Concepts Across Video with Bounding Boxes
 
 !!! example "Video Tracking with Visual Prompts"
@@ -313,6 +335,12 @@ SAM 3 supports both Promptable Concept Segmentation (PCS) and Promptable Visual 
             labels=[1, 1],  # Positive labels
             stream=True,
         )
+
+        # Track concepts across frames already in memory, one result per frame
+        frames = [...]  # list of BGR NumPy arrays or image paths, e.g. sorted(glob.glob("frames/*.jpg"))
+        # or from an (N, 3, H, W) RGB float tensor `video` with values in [0, 1]:
+        # frames = list(video.mul(255).round().byte().flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy())
+        results = predictor(source=frames, text=["person"], stream=True)
         ```
 
 ### Visual Prompts (SAM 2 Compatibility)
@@ -335,7 +363,7 @@ SAM 3 maintains full backward compatibility with SAM 2's visual prompting for si
         results[0].show()
 
         # Multiple points - segments single object with multiple point hints
-        results = model.predict(source="path/to/image.jpg", points=[[400, 370], [900, 370]], labels=[1, 1])
+        results = model.predict(source="path/to/image.jpg", points=[[[400, 370], [900, 370]]], labels=[[1, 1]])
 
         # Box prompt - segments object within bounding box
         results = model.predict(source="path/to/image.jpg", bboxes=[100, 150, 300, 400])
@@ -350,18 +378,29 @@ SAM 3 maintains full backward compatibility with SAM 2's visual prompting for si
 
 ### Image Segmentation
 
-SAM 3 achieves state-of-the-art results across multiple benchmarks, including real-world datasets like [LVIS](../datasets/detect/lvis.md) and [COCO for segmentation](../datasets/segment/coco.md):
+SAM 3 achieves state-of-the-art results across multiple benchmarks, including real-world datasets like LVIS and [COCO for segmentation](../datasets/segment/coco.md):
 
-| Benchmark                     | Metric  | SAM 3    | Previous Best | Improvement |
-| ----------------------------- | ------- | -------- | ------------- | ----------- |
-| **LVIS (zero-shot)**          | Mask AP | **47.0** | 38.5          | +22.1%      |
-| **SA-Co/Gold**                | CGF1    | **65.0** | 34.3 (OWLv2)  | +89.5%      |
-| **COCO (zero-shot)**          | Box AP  | **53.5** | 52.2 (T-Rex2) | +2.5%       |
-| **ADE-847 (semantic seg)**    | mIoU    | **14.7** | 9.2 (APE-D)   | +59.8%      |
-| **PascalConcept-59**          | mIoU    | **59.4** | 58.5 (APE-D)  | +1.5%       |
-| **Cityscapes (semantic seg)** | mIoU    | **65.1** | 44.2 (APE-D)  | +47.3%      |
+| Benchmark                     | Metric  | SAM 3    | Previous Best                                                 | Improvement |
+| ----------------------------- | ------- | -------- | ------------------------------------------------------------- | ----------- |
+| **LVIS (zero-shot)**          | Mask AP | **47.0** | 38.5                                                          | +22.1%      |
+| **SA-Co/Gold**                | CGF1    | **65.0** | 34.3 ([OWLv2](https://platform.ultralytics.com/models/owlv2)) | +89.5%      |
+| **COCO (zero-shot)**          | Box AP  | **53.5** | 52.2 (T-Rex2)                                                 | +2.5%       |
+| **ADE-847 (semantic seg)**    | mIoU    | **14.7** | 9.2 (APE-D)                                                   | +59.8%      |
+| **PascalConcept-59**          | mIoU    | **59.4** | 58.5 (APE-D)                                                  | +1.5%       |
+| **Cityscapes (semantic seg)** | mIoU    | **65.1** | 44.2 (APE-D)                                                  | +47.3%      |
 
 Explore dataset options for quick experimentation in [Ultralytics datasets](../datasets/index.md).
+
+#### SAM 3.1 multi-prompt inference on LVIS minival
+
+The Ultralytics `SAM3SemanticPredictor` was evaluated on all 4,752 LVIS minival images with SAM 3.1 in FP16 at `imgsz=1036`. Each image's query classes were prompted together. Running class-aware non-maximum suppression in FP32 at `iou=0.7` removed duplicate boxes that survived the previous implementation. [Benchmark and reproduction](https://github.com/ultralytics/ultralytics/issues/27371)
+
+| Confidence | Returned boxes before | Returned boxes after | LVIS AP before | LVIS AP after |
+| ---------- | --------------------: | -------------------: | -------------: | ------------: |
+| 0.001      |             4,832,974 |            4,265,953 |          60.74 |         60.65 |
+| 0.25       |                83,568 |               82,072 |          55.92 |         55.89 |
+
+At `conf=0.001`, rare-category AP changed from 63.45 to 63.27.
 
 ### Video Segmentation Performance
 
@@ -377,7 +416,7 @@ SAM 3 shows significant improvements over SAM 2 and prior state-of-the-art acros
 
 ### Few-Shot Adaptation
 
-SAM 3 excels at adapting to new domains with minimal examples, relevant for [data-centric AI](https://www.ultralytics.com/glossary/data-centric-ai) workflows:
+SAM 3 adapts to new domains with [few examples](https://www.ultralytics.com/glossary/few-shot-learning), which is relevant for [data-centric AI](https://www.ultralytics.com/glossary/data-centric-ai) workflows:
 
 | Benchmark    | 0-shot AP | 10-shot AP | Previous Best (10-shot) |
 | ------------ | --------- | ---------- | ----------------------- |
@@ -393,21 +432,21 @@ SAM 3's concept-based prompting with exemplars converges much faster than visual
 | Text only     | 46.4       | baseline          | baseline             |
 | +1 exemplar   | 57.6       | +11.2             | +6.7                 |
 | +2 exemplars  | 62.2       | +15.8             | +9.7                 |
-| +3 exemplars  | **65.0**   | **+18.6**         | **+11.2**            |
-| +4 exemplars  | 65.7       | +19.3             | +11.5 (plateau)      |
+| +3 exemplars  | 65.0       | +18.6             | +11.2                |
+| +4 exemplars  | **65.7**   | **+19.3**         | **+11.5** (plateau)  |
 
 ### Object Counting Accuracy
 
 SAM 3 provides accurate counting by segmenting all instances, a common requirement in [object counting](../guides/object-counting.md):
 
-| Benchmark       | Accuracy  | MAE  | vs Best MLLM       |
-| --------------- | --------- | ---- | ------------------ |
-| **CountBench**  | **95.6%** | 0.11 | 92.4% (Gemini 2.5) |
-| **PixMo-Count** | **87.3%** | 0.22 | 88.8% (Molmo-72B)  |
+| Benchmark       | Accuracy  | MAE  | vs Best MLLM          |
+| --------------- | --------- | ---- | --------------------- |
+| **CountBench**  | **95.6%** | 0.11 | 92.4% (Gemini 2.5)    |
+| **PixMo-Count** | 87.3%     | 0.22 | **88.8%** (Molmo-72B) |
 
 ## SAM 3 vs SAM 2 vs YOLO Comparison
 
-Here we compare SAM 3's capabilities with [SAM 2](./sam-2.md) and [YOLO26](./yolo26.md) models. For real-time open-vocabulary detection and segmentation from the same kinds of prompt, see [YOLOE](./yoloe.md):
+Here we compare SAM 3's capabilities with SAM 2 and [YOLO26](yolo26.md) models:
 
 | Capability                   | SAM 3                                 | SAM 2                | YOLO26n-seg      |
 | ---------------------------- | ------------------------------------- | -------------------- | ---------------- |
@@ -418,16 +457,17 @@ Here we compare SAM 3's capabilities with [SAM 2](./sam-2.md) and [YOLO26](./yol
 | **Video Tracking**           | ✅ Multi-object with identities       | ✅ Multi-object      | ✅ Multi-object  |
 | **LVIS Mask AP (zero-shot)** | **47.0**                              | N/A                  | N/A              |
 | **MOSEv2 J&F**               | **60.1**                              | 47.9                 | N/A              |
-| **Speed (GPU, ms/im)**       | 2921                                  | 857                  | **8.4**          |
+| **Speed (GPU, ms/im)**       | 984.79                                | 552.60               | **3.45**         |
 | **Model Size**               | 3.45 GB                               | 162 MB (base)        | **6.4 MB**       |
 
-Speed benchmarked on NVIDIA RTX PRO 6000 with `torch==2.9.1` and `ultralytics==8.4.19`.
+See the [inference comparison](#sam-comparison-vs-yolo) below for the GPU benchmark setup.
 
 **Key Takeaways**:
 
 - **SAM 3**: Best for open-vocabulary concept segmentation, finding all instances of a concept with text or exemplar prompts
 - **SAM 2**: Best for interactive single-object segmentation in images and videos with geometric prompts
 - **YOLO26**: Best for real-time, high-speed segmentation with optional NMS-free end-to-end inference, [exportable to many formats](../modes/export.md#export-formats) for deployment on GPUs, CPUs, and edge devices
+- **[YOLOE](yoloe.md)**: Best for real-time open-vocabulary detection and segmentation with text or visual prompts
 
 ## SAM Comparison vs YOLO
 
@@ -435,19 +475,22 @@ Comparing SAM 3, SAM 2, SAM, MobileSAM, and FastSAM against Ultralytics YOLO seg
 
 | Model                                                                                          | Size<br><sup>(MB)</sup> | Parameters<br><sup>(M)</sup> | Speed (GPU)<br><sup>(ms/im)</sup> |
 | ---------------------------------------------------------------------------------------------- | ----------------------- | ---------------------------- | --------------------------------- |
-| [Meta SAM-b](sam.md)                                                                           | 375                     | 93.7                         | 1306                              |
-| [Meta SAM2-b](sam-2.md)                                                                        | 162                     | 80.8                         | 857                               |
-| [Meta SAM2-t](sam-2.md)                                                                        | 78.1                    | 38.9                         | 668                               |
-| Meta SAM3                                                                                      | 3450                    | 473.6                        | 2921                              |
-| [MobileSAM](mobile-sam.md)                                                                     | 40.7                    | 10.1                         | 605                               |
-| [FastSAM-s](fast-sam.md) with YOLOv8 [backbone](https://www.ultralytics.com/glossary/backbone) | 23.7                    | 11.8                         | 55.9                              |
-| Ultralytics [YOLOv8n-seg](yolov8.md)                                                           | **6.7** (515x smaller)  | **3.4** (139.1x less)        | **17.4** (167x faster)            |
-| Ultralytics [YOLO11n-seg](yolo11.md)                                                           | **5.9** (585x smaller)  | **2.9** (163.1x less)        | **12.6** (231x faster)            |
-| Ultralytics [YOLO26n-seg](yolo26.md)                                                           | **6.4** (539x smaller)  | **2.7** (175.2x less)        | **8.4** (347x faster)             |
+| [Meta SAM-b](sam.md)                                                                           | 375                     | 93.7                         | 563.43                            |
+| [Meta SAM2-b](sam-2.md)                                                                        | 162                     | 80.8                         | 552.60                            |
+| [Meta SAM2-t](sam-2.md)                                                                        | 78.1                    | 38.9                         | 531.97                            |
+| Meta SAM3                                                                                      | 3450                    | 473.6                        | 984.79                            |
+| [Meta SAM 3.1](#sam-31)                                                                        | —                       | —                            | 983.17                            |
+| [MobileSAM](mobile-sam.md)                                                                     | 40.7                    | 10.1                         | 535.75                            |
+| [FastSAM-s](fast-sam.md) with YOLOv8 [backbone](https://www.ultralytics.com/glossary/backbone) | 23.7                    | 11.8                         | **2.39**                          |
+| Ultralytics [YOLOv8n-seg](https://platform.ultralytics.com/ultralytics/yolov8/yolov8n-seg)     | 6.7 (515x smaller)      | 3.4 (139.1x less)            | 2.46                              |
+| Ultralytics [YOLO11n-seg](https://platform.ultralytics.com/ultralytics/yolo11/yolo11n-seg)     | **5.9** (585x smaller)  | 2.9 (163.1x less)            | 3.03                              |
+| Ultralytics [YOLO26n-seg](https://platform.ultralytics.com/ultralytics/yolo26/yolo26n-seg)     | 6.4 (539x smaller)      | **2.7** (175.2x less)        | 3.45                              |
 
-This comparison demonstrates the substantial differences in model sizes and speeds between SAM variants and YOLO segmentation models. While SAM provides unique automatic segmentation capabilities, YOLO models, particularly YOLOv8n-seg, YOLO11n-seg and YOLO26n-seg, are significantly smaller, faster, and more computationally efficient.
+FastSAM-s recorded the lowest mean GPU latency at 2.39 ms per image. The three YOLO models took 2.46–3.45 ms, compared with 531.97–984.79 ms for MobileSAM and the Meta SAM models. Automatic mask generation and class-based instance segmentation solve different tasks.
 
-Tests run on a NVIDIA RTX PRO 6000 with 96GB of VRAM using `torch==2.9.1` and `ultralytics==8.4.19`. To reproduce this test:
+We measured mean PyTorch 2.16 inference time with Ultralytics 8.4.244 on an NVIDIA RTX PRO 6000. We used `bus.jpg` and `zidane.jpg` at batch size 1 after warmup (10 runs for automatic SAM masks, 100 for FastSAM and YOLO). SAM 3.1 uses the multiplex checkpoint in single-image mode. These timings exclude video tracking.
+
+On eight AMD EPYC 9655 cores, automatic mask generation averaged 49.16 s for SAM 3 and 61.45 s for SAM 3.1 over six runs each.
 
 !!! example
 
@@ -457,21 +500,21 @@ Tests run on a NVIDIA RTX PRO 6000 with 96GB of VRAM using `torch==2.9.1` and `u
         from ultralytics import ASSETS, SAM, YOLO, FastSAM
 
         # Profile SAM3, SAM2-t, SAM2-b, SAM-b, MobileSAM
-        for file in ["sam_b.pt", "sam2_b.pt", "sam2_t.pt", "mobile_sam.pt", "sam3.pt"]:
+        for file in ["sam_b.pt", "sam2_b.pt", "sam2_t.pt", "mobile_sam.pt", "sam3.pt", "sam3.1_multiplex.pt"]:
             model = SAM(file)
             model.info()
-            model(ASSETS)
+            model(ASSETS, batch=1, device=0)
 
         # Profile FastSAM-s
         model = FastSAM("FastSAM-s.pt")
         model.info()
-        model(ASSETS)
+        model(ASSETS, batch=1, device=0)
 
         # Profile YOLO models
         for file_name in ["yolov8n-seg.pt", "yolo11n-seg.pt", "yolo26n-seg.pt"]:
             model = YOLO(file_name)
             model.info()
-            model(ASSETS, nms=False)  # YOLO26 NMS-free head; no-op for YOLOv8/YOLO11
+            model(ASSETS, batch=1, device=0)
         ```
 
 ## Evaluation Metrics
@@ -491,7 +534,7 @@ Where:
 
 ### Why These Metrics?
 
-Traditional AP metrics don't account for calibration, making models difficult to use in practice. By evaluating only predictions above 0.5 confidence, SAM 3's metrics enforce good calibration and mimic real-world usage patterns in interactive [predict](../modes/predict.md) and [track](../modes/track.md) loops.
+Traditional AP metrics don't account for calibration, making models difficult to use in practice. By evaluating only predictions above 0.5 confidence, SAM 3's metrics enforce good calibration and mimic real-world usage patterns in interactive prediction and tracking loops.
 
 ## Key Ablations and Insights
 
@@ -532,8 +575,8 @@ High-quality human annotations provide large gains over synthetic or external da
 SAM 3's concept segmentation capability enables new use cases:
 
 - **Content Moderation**: Find all instances of specific content types across media libraries
-- **E-commerce**: Segment all products of a certain type in catalog images, supporting [auto-annotation](../guides/preprocessing-annotated-data.md)
-- **Medical Imaging**: Identify all occurrences of specific tissue types or abnormalities
+- **E-commerce**: Segment all products of a certain type in catalog images, supporting [auto-annotation](sam.md#auto-annotation-a-quick-path-to-segmentation-datasets)
+- **[Medical Imaging](https://www.ultralytics.com/glossary/medical-image-analysis)**: Identify all occurrences of specific tissue types or abnormalities
 - **Autonomous Systems**: Track all instances of traffic signs, pedestrians, or vehicles by category
 - **Video Analytics**: Count and track all people wearing specific clothing or performing actions
 - **[Dataset Annotation](https://www.ultralytics.com/annotate)**: Rapidly annotate all instances of rare object categories
@@ -564,17 +607,17 @@ The MLLM proposes simple noun phrase queries to SAM 3, analyzes returned masks, 
 
 ## Limitations
 
-While SAM 3 represents a major advancement, it has certain limitations:
+SAM 3 has the following limitations:
 
 - **Phrase Complexity**: Best suited for simple noun phrases; long referring expressions or complex reasoning may require MLLM integration
 - **Ambiguity Handling**: Some concepts remain inherently ambiguous (e.g., "small window", "cozy room")
-- **Computational Requirements**: Larger and slower than specialized detection models like [YOLO](../models/yolo26.md)
+- **Computational Requirements**: Larger and slower than specialized detection models like YOLO
 - **Vocabulary Scope**: Focused on atomic visual concepts; compositional reasoning is limited without MLLM assistance
 - **Rare Concepts**: Performance may degrade on extremely rare or fine-grained concepts not well-represented in training data
 
 ## Citation
 
-!!! quote ""
+!!! quote "Citation"
 
     === "BibTeX"
 
@@ -594,11 +637,15 @@ While SAM 3 represents a major advancement, it has certain limitations:
 
 ### When Was SAM 3 Released?
 
-SAM 3 was released by Meta on **November 19, 2025** and is fully integrated into the `ultralytics` package, with support for [predict mode](../modes/predict.md) and [track mode](../modes/track.md).
+SAM 3 was released by Meta on **November 19, 2025** and is fully integrated into the `ultralytics` package, with support for image prediction and video tracking through dedicated predictors.
 
 ### Is SAM 3 Integrated Into Ultralytics?
 
-Yes! SAM 3 is fully integrated into the Ultralytics Python package, including concept segmentation, SAM 2–style visual prompts, and multi-object video tracking. SAM 3 also powers the [smart annotation](../platform/data/annotation.md) feature on [Ultralytics Platform](https://platform.ultralytics.com), where you can annotate images with just a few clicks.
+Yes. SAM 3 is fully integrated into the Ultralytics Python package, including concept segmentation, SAM 2–style visual prompts, and multi-object video tracking. SAM 3 and SAM 3.1 also power the [smart annotation](../platform/data/annotation.md) feature on [Ultralytics Platform](https://platform.ultralytics.com), where SAM 3.1 is the default model and you can annotate images with just a few clicks. On detection datasets with 1–200 classes, [SAM 3 Text](https://platform.ultralytics.com/models/sam3) and [SAM 3.1 Text](https://platform.ultralytics.com/models/sam3.1) also auto-annotate from your class names, and the [VLM Leaderboard](https://www.ultralytics.com/benchmarks/vlm) compares their accuracy with vision language models.
+
+### Does Ultralytics support SAM 3.1?
+
+Yes, for image prediction. Load `sam3.1_multiplex.pt` wherever the image examples on this page use `sam3.pt`: `SAM("sam3.1_multiplex.pt")` for point and box prompts, and `SAM3SemanticPredictor` for text and exemplar prompts. Object Multiplex video tracking is not supported yet, so keep using `sam3.pt` with the video predictors. See [SAM 3.1](#sam-31) for Meta's benchmarks.
 
 ### What Is Promptable Concept Segmentation (PCS)?
 
@@ -607,8 +654,6 @@ PCS is a new task introduced in SAM 3 that segments **all instances** of a visua
 - **Text prompt**: "yellow school bus" → segments all yellow school buses in the scene
 - **Image exemplar**: Box around one dog → segments all dogs in the image
 - **Combined**: "striped cat" + exemplar box → segments all striped cats matching the example
-
-See related background on [object detection](https://www.ultralytics.com/glossary/object-detection) and [instance segmentation](https://www.ultralytics.com/glossary/instance-segmentation).
 
 ### How Does SAM 3 Differ From SAM 2?
 
@@ -641,7 +686,7 @@ SAM 3 is trained on the **Segment Anything with Concepts (SA-Co)** dataset:
 - **50× more concepts** than existing benchmarks (e.g., LVIS has ~4K concepts)
 - Triple annotation on SA-Co/Gold for measuring human performance bounds
 
-This massive scale and diversity enables SAM 3's superior zero-shot generalization across open-vocabulary concepts.
+This scale and diversity underpin SAM 3's zero-shot generalization across open-vocabulary concepts.
 
 ### How does SAM 3 compare to YOLO26 for segmentation?
 

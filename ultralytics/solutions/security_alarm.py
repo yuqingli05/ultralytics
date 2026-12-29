@@ -39,12 +39,14 @@ class SecurityAlarm(BaseSolution):
         Args:
             **kwargs (Any): Additional keyword arguments passed to the parent class.
         """
+        kwargs.setdefault("tracker", None)  # use every per-frame detection unless a tracker is requested
         super().__init__(**kwargs)
         self.email_sent = False
         self.records = self.CFG["records"]
         self.server = None
         self.to_email = ""
         self.from_email = ""
+        self._password = ""
 
     def authenticate(self, from_email: str, password: str, to_email: str) -> None:
         """Authenticate the email server for sending alert notifications.
@@ -62,11 +64,12 @@ class SecurityAlarm(BaseSolution):
         """
         import smtplib
 
-        self.server = smtplib.SMTP("smtp.gmail.com", 587)
+        self.server = smtplib.SMTP("smtp.gmail.com", 587, timeout=30)
         self.server.starttls()
         self.server.login(from_email, password)
         self.to_email = to_email
         self.from_email = from_email
+        self._password = password
 
     def send_email(self, im0, records: int = 5) -> None:
         """Send an email notification with an image attachment indicating the number of objects detected.
@@ -107,7 +110,10 @@ class SecurityAlarm(BaseSolution):
 
         # Send the email
         try:
+            if self._password:  # log in again, as mail servers close a connection that sat idle since `authenticate`
+                self.authenticate(self.from_email, self._password, self.to_email)
             self.server.send_message(message)
+            self.email_sent = True
             LOGGER.info("Email sent successfully!")
         except Exception as e:
             LOGGER.error(f"Failed to send email: {e}")
@@ -123,7 +129,7 @@ class SecurityAlarm(BaseSolution):
             im0 (np.ndarray): The input image or frame to be processed and annotated.
 
         Returns:
-            (SolutionResults): Contains processed image `plot_im`, 'total_tracks' (total number of tracked objects) and
+            (SolutionResults): Contains processed image `plot_im`, 'total_tracks' (total number of detected objects) and
                 'email_sent' (whether an email alert was triggered).
 
         Examples:
@@ -135,17 +141,16 @@ class SecurityAlarm(BaseSolution):
         annotator = SolutionAnnotator(im0, line_width=self.line_width)  # Initialize annotator
 
         # Iterate over bounding boxes and classes index
-        for box, cls in zip(self.boxes, self.clss):
+        for box, cls, conf in zip(self.boxes, self.clss, self.confs):
             # Draw bounding box
-            annotator.box_label(box, label=self.names[cls], color=colors(cls, True))
-
-        total_det = len(self.clss)
-        if total_det >= self.records and not self.email_sent and self.server:
-            self.send_email(im0, total_det)
-            self.email_sent = True
+            annotator.box_label(box, label=self.adjust_box_label(cls, conf), color=colors(cls, True))
 
         plot_im = annotator.result()
+        total_det = len(self.clss)
+        if total_det >= self.records and not self.email_sent and self.server:
+            self.send_email(plot_im, total_det)
+
         self.display_output(plot_im)  # Display output with base class function
 
         # Return a SolutionResults
-        return SolutionResults(plot_im=plot_im, total_tracks=len(self.track_ids), email_sent=self.email_sent)
+        return SolutionResults(plot_im=plot_im, total_tracks=len(self.boxes), email_sent=self.email_sent)

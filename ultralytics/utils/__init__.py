@@ -11,11 +11,14 @@ import os
 import platform
 import re
 import socket
+import stat
 import sys
+import tempfile
 import threading
 import time
 import warnings
-from functools import lru_cache
+from functools import cached_property, lru_cache, wraps
+from math import isfinite
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -23,13 +26,26 @@ from urllib.parse import unquote
 
 import cv2
 import numpy as np
-import torch
 
 from ultralytics import __version__
+from ultralytics.utils.files import import_execstack
 from ultralytics.utils.git import GitRepo
+
+torch = import_execstack("torch", "torch/lib/*.so*")  # load before patches on glibc >= 2.41
+
 from ultralytics.utils.patches import imread as imread  # re-export for backwards compatibility
 from ultralytics.utils.patches import imread_unicode, imshow, imwrite, torch_save  # for patches
 from ultralytics.utils.tqdm import TQDM  # noqa
+
+
+def __getattr__(name: str):
+    """Load utility modules and lazy constants on first access, after settings initialization."""
+    if name in {"checks", "cpu", "downloads", "torch_utils"}:
+        return importlib.import_module(f"{__name__}.{name}")
+    if name == "ONLINE":
+        globals()["ONLINE"] = is_online()
+        return globals()["ONLINE"]
+    raise AttributeError(f"module {__name__} has no attribute {name}")
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -64,11 +80,12 @@ FILE = Path(__file__).resolve()
 ROOT = FILE.parents[1]  # YOLO
 ASSETS = ROOT / "assets"  # default images
 ASSETS_URL = "https://github.com/ultralytics/assets/releases/download/v0.0.0"  # assets GitHub URL
+# Hosts like upload.wikimedia.org reject the python-requests default User-Agent
+REQUEST_HEADERS = {"User-Agent": f"ultralytics/{__version__} (https://ultralytics.com)"}
 # Configurable Platform URL for debugging (e.g. ULTRALYTICS_PLATFORM_URL=http://localhost:3000)
 PLATFORM_URL = os.getenv("ULTRALYTICS_PLATFORM_URL", "https://platform.ultralytics.com").rstrip("/")
-PLATFORM_API_URL = os.getenv("PLATFORM_API_URL", f"{PLATFORM_URL}/api/webhooks")
 DEFAULT_CFG_PATH = ROOT / "cfg/default.yaml"
-NUM_THREADS = min(8, max(1, os.cpu_count() - 1))  # number of YOLO multiprocessing threads
+NUM_THREADS = min(8, max(1, (os.cpu_count() or 1) - 1))  # number of YOLO multiprocessing threads
 AUTOINSTALL = env_bool("YOLO_AUTOINSTALL", True)  # global auto-install mode
 VERBOSE = env_bool("YOLO_VERBOSE", True)  # global verbose mode
 SAFE_LOAD = env_bool("ULTRALYTICS_SAFE_LOAD")  # opt-in weights_only model loading
@@ -81,31 +98,37 @@ PYTHON_VERSION = platform.python_version()
 TORCH_VERSION = str(torch.__version__)  # Normalize torch.__version__ (PyTorch>1.9 returns TorchVersion objects)
 TORCHVISION_VERSION = importlib.metadata.version("torchvision")  # faster than importing torchvision
 IS_VSCODE = os.environ.get("TERM_PROGRAM") == "vscode"
-RKNN_CHIPS = frozenset(
+RKNN_INT8_CHIPS = frozenset({"rv1103", "rv1106", "rv1103b", "rv1106b"})  # INT8-only Rockchip processors
+RKNN_CHIPS = RKNN_INT8_CHIPS | frozenset(
     {
         "rk3588",
         "rk3576",
         "rk3566",
         "rk3568",
         "rk3562",
-        "rv1103",
-        "rv1106",
-        "rv1103b",
-        "rv1106b",
         "rk2118",
         "rv1126b",
     }
 )  # Rockchip processors available for export
 QNN_HTP_TARGETS = {
-    "68": ("htp_arch", "68"),  # Snapdragon 888
-    "69": ("htp_arch", "69"),  # Snapdragon 8 Gen 1
-    "73": ("htp_arch", "73"),  # Snapdragon 8 Gen 2 / X Elite
-    "75": ("htp_arch", "75"),  # Snapdragon 8 Gen 3
+    "68": ("htp_arch", None),  # Snapdragon 888 (W8A16 only)
+    "69": ("htp_arch", "36"),  # Snapdragon 8 Gen 1
+    "73": ("htp_arch", "43"),  # Snapdragon 8 Gen 2
+    "75": ("htp_arch", "57"),  # Snapdragon 8 Gen 3
     "79": ("soc_model", "69"),  # Snapdragon 8 Elite (SM8750)
-    "81": ("htp_arch", "81"),  # Snapdragon 8 Elite Gen 5
+    "81": ("htp_arch", "87"),  # Snapdragon 8 Elite Gen 5
+    "sc8380xp": ("soc_model", "60"),  # Snapdragon X Elite (also HTP v73)
     "iq-8275": ("soc_model", "82"),  # Dragonwing IQ-8275
     "qcs8275": ("soc_model", "82"),
-}  # Qualcomm Hexagon HTP targets and their ONNX Runtime QNN provider option
+}  # W8A16 provider option and reference SoC model ID for offline FP16 compilation
+XILINX_TARGETS = (
+    "ve2-xc2ve3858",
+    "ve2-xc2ve3504",
+    "ve2-xc2ve3558",
+    "ve2-xc2ve3804",
+    "ve2-xc2ve3304",
+    "ve2-xc2ve3358",
+)  # AMD Versal AI Edge Series Gen 2 Vitis AI compiler devices, the first is the VEK385 evaluation kit default
 HELP_MSG = """
     Examples for running Ultralytics:
 
@@ -133,7 +156,7 @@ HELP_MSG = """
 
             yolo TASK MODE ARGS
 
-            Where   TASK (optional) is one of [detect, segment, semantic, classify, pose, obb, depth]
+            Where   TASK (optional) is one of [detect, segment, semantic, depth, classify, pose, obb]
                     MODE (required) is one of [train, val, predict, export, track, benchmark]
                     ARGS (optional) are any number of custom "arg=value" pairs like "imgsz=320" that override defaults.
                         See all ARGS at https://docs.ultralytics.com/usage/cfg or with "yolo cfg"
@@ -170,15 +193,17 @@ cv2.setNumThreads(0)  # prevent OpenCV from multithreading (incompatible with Py
 os.environ["NUMEXPR_MAX_THREADS"] = str(NUM_THREADS)  # NumExpr max threads
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # suppress verbose TF compiler warnings in Colab
 os.environ["TORCH_CPP_LOG_LEVEL"] = "ERROR"  # suppress "NNPACK.cpp could not initialize NNPACK" warnings
-os.environ["KINETO_LOG_LEVEL"] = "5"  # suppress verbose PyTorch profiler output when computing FLOPs
 
 # Centralized warning suppression
 warnings.filterwarnings("ignore", message="torch.distributed.reduce_op is deprecated")  # PyTorch deprecation
-warnings.filterwarnings("ignore", message="The figure layout has changed to tight")  # matplotlib>=3.7.2
-warnings.filterwarnings("ignore", category=FutureWarning, module="timm")  # mobileclip timm.layers deprecation
+warnings.filterwarnings("ignore", message="TRITON_DEFAULT_FP_FUSION is unset")  # torch 2.15 eager bmm, Triton 3.9
 warnings.filterwarnings("ignore", category=torch.jit.TracerWarning)  # ONNX/TorchScript export tracer warnings
+warnings.filterwarnings("ignore", category=FutureWarning, message="`torch.jit")  # TorchScript export/inference
 warnings.filterwarnings("ignore", category=UserWarning, message=".*prim::Constant.*")  # ONNX shape warning
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="coremltools")  # CoreML np.bool deprecation
+warnings.filterwarnings("ignore", category=UserWarning, message="Output, .* has been renamed")  # CoreML output names
+warnings.filterwarnings("ignore", category=UserWarning, message="No ccache found")  # PaddlePaddle import
+warnings.filterwarnings("ignore", category=UserWarning, message="Warning: Enabling `experimental")  # LiteRT calibration
 logging.getLogger("coremltools").setLevel(logging.ERROR)  # Suppress native binary load failures on non-macOS
 
 # Precompiled type tuples for faster isinstance() checks
@@ -186,40 +211,95 @@ FLOAT_OR_INT = (float, int)
 STR_OR_PATH = (str, Path)
 
 
+def _sanitize_json_value(value):
+    """Make payloads JSON-encodable: non-finite floats become None and other non-JSON values become strings."""
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    if isinstance(value, float):
+        return value if isfinite(value) else None  # avoid "Out of range float values are not JSON compliant" warnings
+    return value if value is None or isinstance(value, (bool, int, str)) else str(value)  # e.g. np.int64, Path
+
+
+class Polars(list):
+    """Ultralytics table of row dictionaries. Use `polars.DataFrame(table)` for the full third-party API."""
+
+    @property
+    def columns(self):
+        """Return the column names in display order."""
+        return list(self[0]) if self else []
+
+    def __getitem__(self, key):
+        """Select a column by name or rows by index or slice."""
+        return [row[key] for row in self] if isinstance(key, str) else super().__getitem__(key)
+
+    def __repr__(self):
+        """Preview the first and last five rows of large tables."""
+        if len(self) > 10:
+            return Polars([*self[:5], dict.fromkeys(self.columns, "..."), *self[-5:]])._format()
+        return self._format() if self else "[]"
+
+    def _format(self):
+        """Align all rows, abbreviating nested coordinates for display only."""
+        from reprlib import repr as short_repr
+
+        columns = self.columns
+        rows = [columns] + [
+            [short_repr(row[c]) if isinstance(row[c], dict) else str(row[c]) for c in columns] for row in self
+        ]
+        widths = [max(map(len, col)) for col in zip(*rows)]
+        return "\n".join("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip() for row in rows)
+
+    def write_csv(self):
+        """Return the table as CSV."""
+        import csv
+        from io import StringIO
+
+        output = StringIO()
+        writer = csv.DictWriter(output, fieldnames=self.columns, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(self)
+        return output.getvalue()
+
+    def write_json(self):
+        """Return the rows as JSON with non-finite numbers encoded as null."""
+        try:
+            return json.dumps(self, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except ValueError:  # JSON represents non-finite coordinates and metrics as null
+            return json.dumps(_sanitize_json_value(self), ensure_ascii=False, separators=(",", ":"))
+
+
 class DataExportMixin:
     """Mixin class for exporting validation metrics or prediction results in various formats.
 
-    This class provides utilities to export performance metrics (e.g., mAP, precision, recall) or prediction results
-    from classification, object detection, segmentation, or pose estimation tasks into various formats: Polars
-    DataFrame, CSV, and JSON.
+    Subclasses provide `summary(normalize, decimals)` as a list of row dictionaries.
 
     Methods:
-        to_df: Convert summary to a Polars DataFrame.
+        to_df: Return the summary as a built-in table.
         to_csv: Export results as a CSV string.
         to_json: Export results as a JSON string.
-        tojson: Deprecated alias for `to_json()`.
 
     Examples:
+        >>> from ultralytics import YOLO
         >>> model = YOLO("yolo26n.pt")
         >>> results = model("image.jpg")
-        >>> df = results.to_df()
+        >>> df = results[0].to_df()
         >>> print(df)
-        >>> csv_data = results.to_csv()
+        >>> csv_data = results[0].to_csv()
     """
 
     def to_df(self, normalize=False, decimals=5):
-        """Create a Polars DataFrame from the prediction results summary or validation metrics.
+        """Create a built-in table from prediction results or validation metrics.
 
         Args:
             normalize (bool, optional): Normalize numerical values for easier comparison.
             decimals (int, optional): Decimal places to round floats.
 
         Returns:
-            (polars.DataFrame): Polars DataFrame containing the summary data.
+            (Polars): A list of row dictionaries with column access by name.
         """
-        import polars as pl  # scope for faster 'import ultralytics'
-
-        return pl.DataFrame(self.summary(normalize=normalize, decimals=decimals))
+        return Polars(self.summary(normalize=normalize, decimals=decimals))
 
     def to_csv(self, normalize=False, decimals=5):
         """Export results or metrics to CSV string format.
@@ -231,26 +311,7 @@ class DataExportMixin:
         Returns:
             (str): CSV content as string.
         """
-        import polars as pl
-
-        df = self.to_df(normalize=normalize, decimals=decimals)
-
-        try:
-            return df.write_csv()
-        except Exception:
-            # Minimal string conversion for any remaining complex types
-            def _to_str_simple(v):
-                if v is None:
-                    return ""
-                elif isinstance(v, (dict, list, tuple, set)):
-                    return repr(v)
-                else:
-                    return str(v)
-
-            df_str = df.select(
-                [pl.col(c).map_elements(_to_str_simple, return_dtype=pl.String).alias(c) for c in df.columns]
-            )
-            return df_str.write_csv()
+        return self.to_df(normalize=normalize, decimals=decimals).write_csv()
 
     def to_json(self, normalize=False, decimals=5):
         """Export results to JSON format.
@@ -373,84 +434,7 @@ class IterableSimpleNamespace(SimpleNamespace):
         return getattr(self, key, default)
 
 
-def plt_settings(rcparams=None, backend="Agg"):
-    """Decorator to temporarily set rc parameters and the backend for a plotting function.
-
-    Args:
-        rcparams (dict, optional): Dictionary of rc parameters to set.
-        backend (str, optional): Name of the backend to use.
-
-    Returns:
-        (Callable): Decorated function with temporarily set rc parameters and backend.
-
-    Examples:
-        >>> @plt_settings({"font.size": 12})
-        ... def plot_function():
-        ...     plt.figure()
-        ...     plt.plot([1, 2, 3])
-        ...     plt.show()
-
-        >>> with plt_settings({"font.size": 12}):
-        ...     plt.figure()
-        ...     plt.plot([1, 2, 3])
-        ...     plt.show()
-    """
-    if rcparams is None:
-        rcparams = {"font.size": 11}
-
-    def decorator(func):
-        """Decorator to apply temporary rc parameters and backend to a function."""
-
-        def wrapper(*args, **kwargs):
-            """Set rc parameters and backend, call the original function, and restore the settings."""
-            import matplotlib.pyplot as plt  # scope for faster 'import ultralytics'
-
-            # Prepend Arial Unicode for non-Latin text (CJK, Arabic, etc.); matplotlib falls back if missing
-            if "font.sans-serif" not in rcparams and not wrapper._fonts_registered:
-                from matplotlib import font_manager
-
-                # Register any fonts in Ultralytics config dir (e.g. Arial.Unicode.ttf) with matplotlib
-                known = {f.fname for f in font_manager.fontManager.ttflist}
-                for f in USER_CONFIG_DIR.glob("*.ttf"):
-                    if str(f) not in known:
-                        font_manager.fontManager.addfont(str(f))
-                wrapper._fonts_registered = True
-            rc = (
-                rcparams
-                if "font.sans-serif" in rcparams
-                else {**rcparams, "font.sans-serif": ["Arial Unicode MS", *plt.rcParams.get("font.sans-serif", [])]}
-            )
-
-            original_backend = plt.get_backend()
-            switch = backend.lower() != original_backend.lower()
-            if switch:
-                # Resolve configured backends first, as get_backend() may return an unavailable backend name
-                if plt._backend_mod is None:
-                    try:
-                        plt.switch_backend(original_backend)
-                    except ImportError:
-                        original_backend = None
-                plt.close("all")  # auto-close()ing of figures upon backend switching is deprecated since 3.8
-                plt.switch_backend(backend)
-
-            # Plot with backend and always revert to original backend
-            try:
-                with plt.rc_context(rc):
-                    result = func(*args, **kwargs)
-            finally:
-                if switch:
-                    plt.close("all")
-                    if original_backend:
-                        plt.switch_backend(original_backend)
-            return result
-
-        wrapper._fonts_registered = False
-        return wrapper
-
-    return decorator
-
-
-def set_logging(name="LOGGING_NAME", verbose=True):
+def set_logging(name=LOGGING_NAME, verbose=True):
     """Set up logging with UTF-8 encoding and configurable verbosity.
 
     This function configures logging for the Ultralytics library, setting the appropriate logging level and formatter
@@ -471,7 +455,7 @@ def set_logging(name="LOGGING_NAME", verbose=True):
 
     Notes:
         - On Windows, this function attempts to reconfigure stdout to use UTF-8 encoding if possible.
-        - If reconfiguration is not possible, it falls back to a custom formatter that handles non-UTF-8 environments.
+        - On Windows, emojis are removed from log messages.
         - The function sets up a StreamHandler with the appropriate formatter and level.
         - The logger's propagate flag is set to False to prevent duplicate logging in parent loggers.
     """
@@ -528,8 +512,8 @@ logging.getLogger("sentry_sdk").setLevel(logging.CRITICAL + 1)
 
 
 def emojis(string=""):
-    """Return platform-dependent emoji-safe version of string."""
-    return string.encode().decode("ascii", "ignore") if WINDOWS else string
+    """Return platform-dependent emoji-safe version of string, removing only the package's emojis on Windows."""
+    return string.translate(str.maketrans("", "", "🚀✅❌⚠💡⚡⏱❎❔😃\ufe0f")) if WINDOWS else string
 
 
 class ThreadingLocked:
@@ -545,7 +529,7 @@ class ThreadingLocked:
         >>> from ultralytics.utils import ThreadingLocked
         >>> @ThreadingLocked()
         ... def my_function():
-        ...    # Your code here
+        ...     pass  # your code here
     """
 
     def __init__(self):
@@ -554,7 +538,6 @@ class ThreadingLocked:
 
     def __call__(self, f):
         """Run thread-safe execution of function or method."""
-        from functools import wraps
 
         @wraps(f)
         def decorated(*args, **kwargs):
@@ -566,53 +549,44 @@ class ThreadingLocked:
 
 
 class YAML:
-    """YAML utility class for efficient file operations with automatic C-implementation detection.
+    """Minimal YAML reader and writer for Ultralytics configs, datasets and export metadata.
 
-    This class provides optimized YAML loading and saving operations using PyYAML's fastest available implementation
-    (C-based when possible). It implements a singleton pattern with lazy initialization, allowing direct class method
-    usage without explicit instantiation. The class handles file path creation, validation, and character encoding
-    issues automatically.
-
-    The implementation prioritizes performance through:
-        - Automatic C-based loader/dumper selection when available
-        - Singleton pattern to reuse the same instance
-        - Lazy initialization to defer import costs until needed
-        - Fallback mechanisms for handling problematic YAML content
-
-    Attributes:
-        _instance: Internal singleton instance storage.
-        yaml: Reference to the PyYAML module.
-        SafeLoader: Best available YAML loader (CSafeLoader if available).
-        SafeDumper: Best available YAML dumper (CSafeDumper if available).
+    Parses the YAML these files use: block mappings and sequences, flow collections, plain, quoted and block scalars,
+    and comments. Plain scalars resolve with YAML 1.2 core rules plus Python's None/True/False spellings, so `yes`,
+    `no`, `on` and `off` stay strings and `1e-3` is a float. Anchors, aliases, tags and complex keys raise ValueError.
+    Saved files write nested dicts as blocks and other values inline, readable by any YAML parser.
 
     Examples:
+        >>> from ultralytics.utils import YAML
         >>> data = YAML.load("config.yaml")
         >>> data["new_value"] = 123
         >>> YAML.save("updated_config.yaml", data)
         >>> YAML.print(data)
     """
 
-    _instance = None
+    _CONST = {
+        **dict.fromkeys(("", "~", "null", "Null", "NULL", "None")),
+        **dict.fromkeys(("true", "True", "TRUE"), True),
+        **dict.fromkeys(("false", "False", "FALSE"), False),
+        **dict.fromkeys((".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF"), float("inf")),
+        **dict.fromkeys(("-.inf", "-.Inf", "-.INF"), float("-inf")),
+        **dict.fromkeys((".nan", ".NaN", ".NAN"), float("nan")),
+    }
+    _ESC = dict(zip('0abt\tnvfre "/\\N_LP', '\0\a\b\t\t\n\v\f\r\x1b "/\\\x85\xa0\u2028\u2029'))
+    _YAML11 = {"y", "n", "yes", "no", "on", "off"}  # quoted on save so YAML 1.1 readers keep them strings
+    _COMMENT = re.compile(r"[ \t]#")
+    _QUOTED = re.compile(r""""(?:[^"\\]|\\[\s\S])*"|'(?:[^']|'')*'(?!')""")
+    _FLOW = re.compile(  # flow token: quoted scalar | indicator | comment | plain scalar
+        rf"\s*(?:({_QUOTED.pattern})|([\[\]{{}},:])|(#.*)|([^\s,\[\]{{}}#](?:[^,\[\]{{}}:#]|:(?=[^\s,\[\]{{}}])|(?<=\S)#)*))"
+    )
+    _FOLD = r"(?:(?:(?<![ \t])|(?<=\\[ \t]))[ \t]+)?\n((?:[ \t]*\n)*)[ \t]*"  # quoted line break: one folds to a space, n + 1 to n newlines
+    _DQ = re.compile(rf"\\(x[0-9A-Fa-f]{{2}}|u[0-9A-Fa-f]{{4}}|U[0-9A-Fa-f]{{8}}|\n[ \t]*|[\s\S])|{_FOLD}")
+    _PLAIN = re.compile(r"(?:\.\.?/|[^\s\d+.\-?:,\[\]{}#&*!|>'\"%@`<=])(?:[^\n\r\t:#]|:(?! |$)|(?<! )#)*(?<! )")
 
-    @classmethod
-    def _get_instance(cls):
-        """Initialize singleton instance on first use."""
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
-
-    def __init__(self):
-        """Initialize with optimal YAML implementation (C-based when available)."""
-        import yaml
-
-        self.yaml = yaml
-        # Use C-based implementation if available for better performance
-        try:
-            self.SafeLoader = yaml.CSafeLoader
-            self.SafeDumper = yaml.CSafeDumper
-        except (AttributeError, ImportError):
-            self.SafeLoader = yaml.SafeLoader
-            self.SafeDumper = yaml.SafeDumper
+    def __init__(self, text: str):
+        """Split a YAML document into lines for `parse()`."""
+        self.lines = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        self.i = 0
 
     @classmethod
     def save(cls, file="data.yaml", data=None, header=""):
@@ -620,10 +594,10 @@ class YAML:
 
         Args:
             file (str | Path): Path to save YAML file.
-            data (dict | None): Dict or compatible object to save.
+            data (dict | None): Dict to save. Top-level values of non-YAML-serializable types are converted to strings
+                in place.
             header (str): Optional string to add at file beginning.
         """
-        instance = cls._get_instance()
         if data is None:
             data = {}
 
@@ -639,40 +613,32 @@ class YAML:
 
         # Write YAML file
         with open(file, "w", errors="ignore", encoding="utf-8") as f:
-            if header:
-                f.write(header)
-            instance.yaml.dump(data, f, sort_keys=False, allow_unicode=True, Dumper=instance.SafeDumper)
+            f.write(header + cls._dump(data))
 
     @classmethod
     def load(cls, file="data.yaml", append_filename=False):
-        """Load YAML file to Python object with robust error handling.
+        """Load YAML file to Python object.
 
         Args:
             file (str | Path): Path to YAML file.
             append_filename (bool): Whether to add filename to returned dict.
 
         Returns:
-            (dict): Loaded YAML content.
-        """
-        instance = cls._get_instance()
-        assert str(file).endswith((".yaml", ".yml")), f"Not a YAML file: {file}"
+            (dict): Loaded YAML content, or an empty dict for an empty file.
 
-        # Read file content
+        Raises:
+            AssertionError: If the file does not have a .yaml or .yml suffix.
+            ValueError: If the file contains a YAML syntax error or is not a YAML mapping.
+        """
+        assert str(file).lower().endswith((".yaml", ".yml")), f"Not a YAML file: {file}"
         with open(file, errors="ignore", encoding="utf-8") as f:
             s = f.read()
-
-        # Try loading YAML with fallback for problematic characters
         try:
-            data = instance.yaml.load(s, Loader=instance.SafeLoader)
+            data = cls(s).parse()
         except Exception as e:
-            # Remove problematic characters and retry
-            s = re.sub(r"[^\x09\x0A\x0D\x20-\x7E\x85\xA0-\uD7FF\uE000-\uFFFD\U00010000-\U0010ffff]+", "", s)
-            try:
-                data = instance.yaml.load(s, Loader=instance.SafeLoader)
-            except Exception:
-                raise ValueError(
-                    f"YAML syntax error in '{file}': {e}\nVerify YAML with https://ray.run/tools/yaml-formatter"
-                ) from None
+            raise ValueError(
+                f"YAML syntax error in '{file}': {e}\nVerify YAML with https://ray.run/tools/yaml-formatter"
+            ) from None
 
         if data is None:  # empty file, comments only, or explicit 'null'
             data = {}
@@ -680,10 +646,6 @@ class YAML:
             raise ValueError(
                 f"'{file}' is not a valid YAML mapping. Verify YAML with https://ray.run/tools/yaml-formatter"
             )
-
-        # Check for accidental user-error None strings (should be 'null' in YAML)
-        if "None" in data.values():
-            data = {k: None if v == "None" else v for k, v in data.items()}
 
         if append_filename:
             data["yaml_file"] = str(file)
@@ -696,21 +658,306 @@ class YAML:
         Args:
             yaml_file (str | Path | dict): Path to YAML file or dict to print.
         """
-        instance = cls._get_instance()
-
-        # Load file if path provided
         yaml_dict = cls.load(yaml_file) if isinstance(yaml_file, (str, Path)) else yaml_file
+        LOGGER.info(f"Printing '{colorstr('bold', 'black', yaml_file)}'\n\n{cls._dump(yaml_dict)}")
 
-        # Use -1 for unlimited width in C implementation
-        dump = instance.yaml.dump(yaml_dict, sort_keys=False, allow_unicode=True, width=-1, Dumper=instance.SafeDumper)
+    @classmethod
+    def _dump(cls, v, indent: str = "") -> str:
+        """Serialize a dict or list in PyYAML's block layout, with scalars and empty collections inline."""
+        out = []
+        mapping = isinstance(v, dict)
+        for k, x in v.items() if mapping else enumerate(v):
+            head = f"{indent}{cls._repr(k)}:" if mapping else f"{indent}-"
+            if isinstance(x, (dict, list, tuple)) and x:
+                if mapping:  # nested dict indented, nested list at the key's indent like PyYAML
+                    out.append(f"{head}\n{cls._dump(x, indent + '  ' if isinstance(x, dict) else indent)}")
+                else:  # '- - x' and '- k: v' put the item's first line after its dash
+                    out.append(f"{head} {cls._dump(x, indent + '  ')[len(indent) + 2 :]}")
+            else:
+                out.append(f"{head} {cls._repr(x)}\n")
+        return "".join(out)
 
-        LOGGER.info(f"Printing '{colorstr('bold', 'black', yaml_file)}'\n\n{dump}")
+    @classmethod
+    def _repr(cls, v) -> str:
+        """Represent a scalar or empty collection inline, strings plain when unambiguous and double-quoted otherwise."""
+        if v is None or v is True or v is False:
+            return {None: "null", True: "true", False: "false"}[v]
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, float):
+            s = {"nan": ".nan", "inf": ".inf", "-inf": "-.inf"}.get(r := repr(float(v)), r)  # np.float64(x) -> x
+            return s.replace("e", ".0e") if "e" in s and "." not in s else s  # '1.0e-05' so YAML 1.1 reads a float
+        if isinstance(v, (dict, list, tuple)):
+            return "{}" if isinstance(v, dict) else "[]"
+        v = str(v)
+        if (
+            v.isprintable()
+            and (v.isidentifier() or cls._PLAIN.fullmatch(v))
+            and cls._scalar(v) is v
+            and v.lower() not in cls._YAML11
+        ):
+            return v
+        return re.sub(r"[\x7f-\x9f]", lambda m: f"\\x{ord(m[0]):02x}", json.dumps(v, ensure_ascii=False))
+
+    @classmethod
+    def _scalar(cls, s: str):
+        """Resolve a plain scalar to None, bool, int, float or str."""
+        if s in cls._CONST:
+            return cls._CONST[s]
+        if s[0] in "0123456789+-." and s[-1] in "0123456789.":
+            for f in (int, float):
+                try:
+                    return f(s)
+                except ValueError:
+                    pass
+        return s
+
+    @classmethod
+    def _unquote(cls, s: str) -> str:
+        """Decode a quoted scalar, including its quotes, by folding line breaks and resolving escapes."""
+        q, s = s[0], s[1:-1]
+        if q == "'":
+            return (re.sub(cls._FOLD, cls._fold, s) if "\n" in s else s).replace("''", "'")
+        return cls._DQ.sub(cls._escape, s) if "\\" in s or "\n" in s else s
+
+    @classmethod
+    def _escape(cls, m) -> str:
+        """Replace one double-quoted escape sequence or folded line break."""
+        e = m[1]
+        if e is None:
+            return cls._fold(m, 2)
+        if e[0] == "\n" or len(e) > 1:  # escaped line break, or \x, \u, \U code point
+            return "" if e[0] == "\n" else chr(int(e[1:], 16))
+        if e not in cls._ESC:
+            raise ValueError(f"unknown escape '\\{e}' in a double-quoted string, use single quotes for Windows paths")
+        return cls._ESC[e]
+
+    @staticmethod
+    def _fold(m, group: int = 1) -> str:
+        """Fold a matched line break: one break becomes a space, n + 1 breaks become n newlines."""
+        return "\n" * m[group].count("\n") or " "
+
+    def parse(self):
+        r"""Parse the YAML document passed to the constructor.
+
+        Returns:
+            (Any): The top-level node, usually a dict, or None for an empty document.
+
+        Raises:
+            ValueError: If the document has a syntax error or uses unsupported YAML features.
+
+        Examples:
+            >>> YAML("names:\n  0: person\nnc: 1").parse()
+            {'names': {0: 'person'}, 'nc': 1}
+        """
+        n, c = self._peek()
+        while c[:1] == "%" or c == "---" or c.startswith("--- "):  # %YAML/%TAG directives, then the document start
+            self.lines[self.i] = "" if c[0] == "%" else c[4:]
+            n, c = self._peek()
+        v = None if n < 0 else self._node(n, c, -1)
+        if (m := self._peek())[0] >= 0:  # a single document only, so '...' and later content raise
+            self._error(f"unexpected {m[1]!r}")
+        return v
+
+    def _error(self, msg):
+        """Raise a ValueError for the current line."""
+        raise ValueError(f"line {self.i + 1}: {msg}")
+
+    def _peek(self):
+        """Advance past blank and comment lines, returning (indent, content) of the next line or (-1, '') at the end."""
+        while self.i < len(self.lines):
+            line = self.lines[self.i]
+            c = line.strip(" \t")
+            if c and c[0] != "#":
+                n = len(line) - len(line.lstrip(" "))
+                if line[n] == "\t":
+                    self._error("tab indentation")
+                return n, c
+            self.i += 1
+        return -1, ""
+
+    @classmethod
+    def _key(cls, c):
+        """Split a 'key: value' line into (key, rest), or return None if it is not a mapping entry."""
+        if c[0] in "\"'":
+            m = cls._QUOTED.match(c)
+            tail = c[m.end() :].lstrip(" \t") if m else ""
+            return (cls._unquote(m[0]), tail[1:].strip(" \t")) if tail[:1] == ":" and tail[1:2] in {"", " "} else None
+        j = c.find(": ")
+        j = len(c) - 1 if j < 0 and c[-1] == ":" else j
+        k = c[:j].rstrip(" \t")
+        if j <= 0 or not k or c[0] in "[{&*!" or c[:2] == "- " or cls._COMMENT.search(k):
+            return None
+        return cls._scalar(k), c[j + 1 :].strip(" \t")
+
+    def _node(self, n, c, p):
+        """Parse the block node whose first line has indent n and content c, inside a parent node at indent p."""
+        if c == "-" or c.startswith("- "):
+            return self._seq(n)
+        if self._key(c):
+            return self._map(n)
+        self.i += 1
+        return self._value(c, p)
+
+    def _map(self, n):
+        """Parse a block mapping at indent n."""
+        d = {}
+        while True:
+            m, c = self._peek()
+            if m < n:
+                return d
+            kv = self._key(c) if m == n else None
+            if kv is None:
+                self._error(f"expected 'key: value' at indent {n}, got {c!r}")
+            self.i += 1
+            d[kv[0]] = self._value(kv[1], n)
+
+    def _seq(self, n):
+        """Parse a block sequence whose '-' indicators are at indent n."""
+        out = []
+        while True:
+            m, c = self._peek()
+            if m != n or not (c == "-" or c.startswith("- ")):
+                if m > n:
+                    self._error(f"bad indentation of {c!r}")
+                return out
+            rest = c[1:].lstrip(" ")
+            if not rest or rest[0] == "#":  # empty item: a block indented under the dash, otherwise null
+                self.i += 1
+                m, c = self._peek()
+                out.append(self._node(m, c, n) if m > n else None)
+            elif rest == "-" or rest.startswith("- ") or self._key(rest):
+                k = n + len(c) - len(rest)
+                self.lines[self.i] = " " * k + rest  # re-read '- key: v' and '- - x' as a node at the item's column
+                out.append(self._node(k, rest, n))
+            else:
+                self.i += 1
+                out.append(self._value(rest, n))
+
+    def _value(self, rest, n):
+        """Parse a value starting with text rest, on a line that belongs to a parent node at indent n."""
+        if not rest or rest[0] == "#":  # nested block, indentless sequence or null
+            m, c = self._peek()
+            return self._node(m, c, n) if m > n or (m == n and (c == "-" or c.startswith("- "))) else None
+        if rest[0] in "[{\"'":  # flow collection or quoted scalar, possibly spanning lines
+            flow, i, k = rest[0] in "[{", self.i, 0
+            while True:  # add following lines in doubling chunks so long multi-line values stay linear
+                text = "\n".join([rest, *self.lines[i : i + k]]) if k else rest
+                if flow:
+                    end, toks = self._flow_tokens(text)
+                else:
+                    end = m.end() if (m := self._QUOTED.match(text)) else -1
+                if end >= 0:
+                    break
+                if i + k >= len(self.lines):
+                    self._error("unterminated flow collection or quoted scalar")
+                k = 2 * k or 1
+            self.i = i + text.count("\n", 0, end)
+            tail = text[end:].split("\n", 1)[0].strip(" \t")
+            if tail[:1] not in {"", "#"}:
+                self._error(f"unexpected {tail!r}")
+            return self._flow(text[:end], toks) if flow else self._unquote(text[:end])
+        if rest[0] in "|>":
+            return self._block_scalar(rest, n)
+        if rest[0] in "&*!":
+            self._error("anchors, aliases and tags are not supported")
+        s, j = self._COMMENT.split(rest, maxsplit=1)[0].rstrip(" \t") if "#" in rest else rest, self.i
+        while (m := self._peek())[0] > n:  # multi-line plain scalar: a line break folds to a space, n blank lines to n
+            s += ("\n" * (self.i - j) or " ") + (
+                self._COMMENT.split(m[1], maxsplit=1)[0].rstrip(" \t") if "#" in m[1] else m[1]
+            )
+            self.i = j = self.i + 1
+        if ": " in s or s.endswith(":"):
+            self._error(f"mapping inside plain scalar {s!r}")
+        return self._scalar(s)
+
+    def _block_scalar(self, header, n):
+        """Read a literal '|' or folded '>' block scalar with optional chomping and indentation indicators."""
+        h = header.split("#", 1)[0].strip(" \t")
+        if not re.fullmatch(r"[|>]([1-9]?[+-]?|[+-][1-9])", h):
+            self._error(f"invalid block scalar header {header!r}, quote values that start with '|' or '>'")
+        lines, ind = [], n + int(d[0]) if (d := re.search(r"\d", h)) else None  # an indicator fixes the content indent
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            if raw.strip(" \t"):
+                m = len(raw) - len(raw.lstrip(" "))
+                if m <= n or (ind is not None and m < ind):  # a less-indented line ends the scalar
+                    break
+                ind = m if ind is None else ind
+            lines.append(raw)
+            self.i += 1
+        ind = max(map(len, lines), default=0) if ind is None else ind  # no content line: every line is empty
+        lines, trailing = [x[ind:] for x in lines], -(self.i == len(self.lines))  # '' after the final break is no line
+        while lines and not lines[-1]:  # only empty lines chomp, spaces past the indent are content
+            lines.pop()
+            trailing += 1
+        text = "\n".join(lines)
+        if h[0] == ">":  # fold breaks between unindented text lines: one to a space, n + 1 to n newlines
+            text = re.sub(r"(?m)^([^ \n].*)\n(\n*)(?=[^ \n])", lambda m: m[1] + (m[2] or " "), text)
+        if "-" in h or trailing < 0:  # strip, or no final line break at end of file
+            return text
+        return (text + "\n" if text else "") + "\n" * (trailing if "+" in h else 0)
+
+    @classmethod
+    def _flow_tokens(cls, text):
+        """Tokenize the leading flow collection, returning its end index or -1 if incomplete."""
+        depth, toks = 0, []
+        for m in cls._FLOW.finditer(text.rstrip()):
+            if m[3]:  # comment
+                continue
+            toks.append((m[1], m[2], m[4]))
+            depth += (m[2] in {"[", "{"}) - (m[2] in {"]", "}"})
+            if not depth:
+                return m.end(), toks
+        return -1, toks
+
+    def _flow(self, text, toks):
+        """Parse a complete flow collection."""
+        pos = 0
+
+        def node():
+            """Parse the flow node at the current token."""
+            nonlocal pos
+            q, ind, plain = toks[pos]
+            pos += 1
+            if plain and plain[0] in "&*!":
+                self._error("anchors, aliases and tags are not supported")
+            if q:
+                return self._unquote(q)
+            if plain:
+                plain = plain.rstrip(" \t\n")
+                return self._scalar(re.sub(self._FOLD, self._fold, plain) if "\n" in plain else plain)
+            if ind not in {"[", "{"}:
+                self._error(f"unexpected {ind!r} in {text!r}")
+            close, out = ("]", []) if ind == "[" else ("}", {})
+            while toks[pos][1] != close:
+                k = node()
+                if ind == "[":
+                    out.append(k)
+                elif toks[pos][1] == ":":
+                    pos += 1
+                    out[k] = None if toks[pos][1] in {",", "}"} else node()
+                else:
+                    out[k] = None
+                if toks[pos][1] == ",":
+                    pos += 1
+                elif toks[pos][1] != close:
+                    self._error(f"expected ',' or '{close}' in {text!r}")
+            pos += 1
+            return out
+
+        try:
+            return node()
+        except IndexError:
+            self._error(f"unterminated flow collection {text!r}")
 
 
 # Default configuration
 DEFAULT_CFG_DICT = YAML.load(DEFAULT_CFG_PATH)
 DEFAULT_CFG_KEYS = DEFAULT_CFG_DICT.keys()
 DEFAULT_CFG = IterableSimpleNamespace(**DEFAULT_CFG_DICT)
+PREDICT_IOU = 0.5  # NMS IoU when `iou` is unset in predict/export: highest COCO F1 at the predict conf
+PREDICT_MAX_DET = 1000  # export default and prediction default for checkpoints without a higher limit
 
 
 def read_device_model() -> str:
@@ -720,6 +967,39 @@ def read_device_model() -> str:
         (str): Platform release string in lowercase, used to identify device models like Jetson or Raspberry Pi.
     """
     return platform.release().lower()
+
+
+def cpu_threads(n: int | None = None) -> int:
+    """Cap an inference runtime's CPU thread count, on Linux, at the CPUs the process may use.
+
+    Runtimes such as ONNX Runtime and NCNN size their default pools to the host's cores, ignoring the affinity mask
+    (`taskset`, Docker `--cpuset-cpus`) and a cgroup v1 or v2 CPU quota (Docker `--cpus`, Kubernetes CPU limits, systemd
+    `CPUQuota`) on the process cgroup or any of its ancestors.
+
+    Args:
+        n (int, optional): Thread count the runtime would use, by default the physical cores, at most 8.
+
+    Returns:
+        (int): Thread count, at least 1.
+    """
+    if n is None:
+        import psutil  # scoped as slow import
+
+        n = min(8, psutil.cpu_count(logical=False) or os.cpu_count())
+    if LINUX:
+        n = min(n, len(os.sched_getaffinity(0)))
+        proc = Path("/proc/self/cgroup")
+        for _, ctrl, own in (s.split(":", 2) for s in proc.read_text().splitlines()) if proc.is_file() else ():
+            # v2 lines name no controllers and keep "<quota|max> <period>" in cpu.max; systemd and container runtimes
+            # mount each v1 hierarchy at /sys/fs/cgroup/<controllers in name order>, which kernel 3.10 lists reversed,
+            # and the cpu one keeps quota (-1 for none) and period
+            files = ("cpu.cfs_quota_us", "cpu.cfs_period_us") if ctrl else ("cpu.max",)
+            cg = Path(f"/sys/fs/cgroup/{','.join(sorted(ctrl.split(',')))}{own}")
+            for d in (d for d in (cg, *cg.parents) if (d / files[0]).is_file()):
+                if (q := " ".join((d / f).read_text() for f in files).split())[0] not in {"max", "-1"}:
+                    # round up from .6: Cloud Run gives 2 vCPUs 1.6-2.1 CPUs, ONNX Runtime throttles at --cpus 1.5
+                    n = min(n, int(int(q[0]) / int(q[1]) + 0.4))
+    return max(1, n)
 
 
 def is_ubuntu() -> bool:
@@ -746,19 +1026,19 @@ def is_debian(codenames: list[str] | str | None = None) -> list[bool] | bool:
         (list[bool] | bool): List of booleans indicating if OS matches each Debian codename, or a single boolean if no
             codenames provided.
     """
+    if isinstance(codenames, str):
+        codenames = [codenames]
     try:
         with open("/etc/os-release") as f:
             content = f.read()
             if codenames is None:
                 return "ID=debian" in content
-            if isinstance(codenames, str):
-                codenames = [codenames]
             return [
                 f"VERSION_CODENAME={codename}" in content if codename else "ID=debian" in content
                 for codename in codenames
             ]
     except FileNotFoundError:
-        return [False] * len(codenames) if codenames else False
+        return [False] * len(codenames) if codenames is not None else False
 
 
 def is_colab():
@@ -767,7 +1047,8 @@ def is_colab():
     Returns:
         (bool): True if running inside a Colab notebook, False otherwise.
     """
-    return "COLAB_RELEASE_TAG" in os.environ or "COLAB_BACKEND_VERSION" in os.environ
+    # Kaggle images also set COLAB_RELEASE_TAG
+    return not is_kaggle() and ("COLAB_RELEASE_TAG" in os.environ or "COLAB_BACKEND_VERSION" in os.environ)
 
 
 def is_kaggle():
@@ -776,7 +1057,7 @@ def is_kaggle():
     Returns:
         (bool): True if running inside a Kaggle kernel, False otherwise.
     """
-    return os.environ.get("PWD") == "/kaggle/working" and os.environ.get("KAGGLE_URL_BASE") == "https://www.kaggle.com"
+    return "KAGGLE_KERNEL_RUN_TYPE" in os.environ
 
 
 def is_jupyter():
@@ -827,7 +1108,7 @@ def is_jetson(jetpack=None) -> bool:
     """Determine if the Python environment is running on an NVIDIA Jetson device.
 
     Args:
-        jetpack (int | None): If specified, check for specific JetPack version (4, 5, 6).
+        jetpack (int | None): If specified, check for specific JetPack version (4, 5, 6, 7).
 
     Returns:
         (bool): True if running on an NVIDIA Jetson device, False otherwise.
@@ -836,8 +1117,8 @@ def is_jetson(jetpack=None) -> bool:
     if jetson and jetpack:
         try:
             content = Path("/etc/nv_tegra_release").read_text()
-            version_map = {4: "R32", 5: "R35", 6: "R36", 7: "R38"}  # JetPack to L4T major version mapping
-            return jetpack in version_map and version_map[jetpack] in content
+            version_map = {4: ("R32",), 5: ("R35",), 6: ("R36",), 7: ("R38", "R39")}  # JetPack to L4T major versions
+            return any(r in content for r in version_map.get(jetpack, ()))
         except Exception:
             return False
     return jetson
@@ -875,13 +1156,13 @@ def is_online() -> bool:
 
 
 def is_pip_package(filepath: str = __name__) -> bool:
-    """Determine if the file at the given filepath is part of a pip package.
+    """Determine if the given module is importable from an installed package.
 
     Args:
-        filepath (str): The filepath to check.
+        filepath (str): The dotted module name to check, e.g. 'ultralytics.utils'.
 
     Returns:
-        (bool): True if the file is part of a pip package, False otherwise.
+        (bool): True if the module spec is found and has an origin, False otherwise.
     """
     import importlib.util
 
@@ -939,13 +1220,13 @@ def get_ubuntu_version():
     """Retrieve the Ubuntu version if the OS is Ubuntu.
 
     Returns:
-        (str): Ubuntu version or None if not an Ubuntu OS.
+        (str | None): Ubuntu version, e.g. '22.04', or None if not an Ubuntu OS.
     """
     if is_ubuntu():
         try:
             with open("/etc/os-release") as f:
-                return re.search(r'VERSION_ID="(\d+\.\d+)"', f.read())[1]
-        except (FileNotFoundError, AttributeError):
+                return m[1] if (m := re.search(r'VERSION_ID="(\d+\.\d+)"', f.read())) else None
+        except FileNotFoundError:
             return None
 
 
@@ -957,44 +1238,42 @@ def get_user_config_dir(sub_dir="Ultralytics"):
 
     Returns:
         (Path): The path to the user config directory.
-    """
-    if env_dir := os.getenv("YOLO_CONFIG_DIR"):
-        p = Path(env_dir).expanduser() / sub_dir
-    elif LINUX:
-        p = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / sub_dir
-    elif WINDOWS:
-        p = Path.home() / "AppData" / "Roaming" / sub_dir
-    elif MACOS:
-        p = Path.home() / "Library" / "Application Support" / sub_dir
-    else:
-        raise ValueError(f"Unsupported operating system: {platform.system()}")
 
-    if p.exists():  # already created → trust it
-        return p
-    if is_dir_writeable(p.parent):  # create if possible
+    Raises:
+        ValueError: If the operating system is not supported and YOLO_CONFIG_DIR is not set.
+    """
+    p = "~"
+    # Create if possible; Path.home() raises KeyError (3.8-3.9) or RuntimeError (3.10+) when HOME and passwd are absent
+    with contextlib.suppress(OSError, RuntimeError, KeyError):
+        if env_dir := os.getenv("YOLO_CONFIG_DIR"):
+            p = Path(env_dir).expanduser() / sub_dir
+        elif LINUX:
+            p = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / sub_dir
+        elif WINDOWS:
+            p = Path.home() / "AppData" / "Roaming" / sub_dir
+        elif MACOS:
+            p = Path.home() / "Library" / "Application Support" / sub_dir
+        else:
+            raise ValueError(f"Unsupported operating system: {platform.system()}")
         p.mkdir(parents=True, exist_ok=True)
         return p
 
-    # Fallbacks for Docker, GCP/AWS functions where only /tmp is writable
-    for alt in [Path("/tmp") / sub_dir, Path.cwd() / sub_dir]:
-        if alt.exists():
-            return alt
-        if is_dir_writeable(alt.parent):
-            alt.mkdir(parents=True, exist_ok=True)
-            LOGGER.warning(
-                f"user config directory '{p}' is not writable, using '{alt}'. Set YOLO_CONFIG_DIR to override."
-            )
-            return alt
-
-    # Last fallback → CWD
-    p = Path.cwd() / sub_dir
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    # Fallback for Docker, GCP/AWS functions where only /tmp is writable, private to the current user
+    alt = Path(tempfile.gettempdir()) / (sub_dir if WINDOWS else f"{sub_dir}-{os.getuid()}")
+    try:
+        alt.mkdir(mode=0o777 if WINDOWS else 0o700)  # a Windows 0o700 DACL locks out non-elevated runs
+    except OSError:
+        with contextlib.suppress(OSError):  # own private dir only, never a symlink; Windows %TEMP% is per-user
+            info = alt.lstat()
+            if stat.S_ISDIR(info.st_mode) and (WINDOWS or (info.st_uid, info.st_mode & 0o777) == (os.getuid(), 0o700)):
+                return alt
+        alt = Path(tempfile.mkdtemp(prefix=f"{sub_dir}-"))  # otherwise a new private dir for this process
+    LOGGER.warning(f"user config directory '{p}' is not writable, using '{alt}'. Set YOLO_CONFIG_DIR to override.")
+    return alt
 
 
 # Define constants (required below)
 DEVICE_MODEL = read_device_model()  # is_jetson() and is_raspberrypi() depend on this constant
-ONLINE = is_online()
 IS_COLAB = is_colab()
 IS_KAGGLE = is_kaggle()
 IS_DOCKER = is_docker()
@@ -1002,7 +1281,7 @@ IS_JETSON = is_jetson()
 IS_JUPYTER = is_jupyter()
 IS_PIP_PACKAGE = is_pip_package()
 IS_RASPBERRYPI = is_raspberrypi()
-IS_DEBIAN, IS_DEBIAN_BOOKWORM, IS_DEBIAN_TRIXIE = is_debian([None, "bookworm", "trixie"])
+IS_DEBIAN, IS_DEBIAN_BOOKWORM = is_debian([None, "bookworm"])
 IS_UBUNTU = is_ubuntu()
 GIT = GitRepo()
 USER_CONFIG_DIR = get_user_config_dir()  # Ultralytics settings dir
@@ -1119,7 +1398,7 @@ class TryExcept(contextlib.ContextDecorator):
         return True
 
 
-class Retry(contextlib.ContextDecorator):
+class Retry:
     """Retry class for function execution with exponential backoff.
 
     This decorator can be used to retry a function on exceptions, up to a specified number of times with an
@@ -1127,8 +1406,9 @@ class Retry(contextlib.ContextDecorator):
     other unreliable processes.
 
     Attributes:
-        times (int): Maximum number of retry attempts.
-        delay (int): Initial delay between retries in seconds.
+        times (int): Maximum number of attempts, including the first call.
+        delay (int): Base delay in seconds; the wait after the n-th failed attempt is `delay * 2**n`.
+        verbose (bool): Whether to log a warning for each failed attempt.
 
     Examples:
         Example usage as a decorator:
@@ -1143,24 +1423,21 @@ class Retry(contextlib.ContextDecorator):
         self.times = times
         self.delay = delay
         self.verbose = verbose  # False when the caller's own logging would feed back into its retries
-        self._attempts = 0
 
     def __call__(self, func):
         """Decorator implementation for Retry with exponential backoff."""
 
         def wrapped_func(*args, **kwargs):
             """Apply retries to the decorated function or method."""
-            self._attempts = 0
-            while self._attempts < self.times:
+            for attempt in range(1, self.times + 1):
                 try:
                     return func(*args, **kwargs)
                 except Exception as e:
-                    self._attempts += 1
                     if self.verbose:
-                        LOGGER.warning(f"Retry {self._attempts}/{self.times} failed: {e}")
-                    if self._attempts >= self.times:
+                        LOGGER.warning(f"Retry {attempt}/{self.times} failed: {e}")
+                    if attempt >= self.times:
                         raise
-                    time.sleep(self.delay * (2**self._attempts))  # exponential backoff delay
+                    time.sleep(self.delay * (2**attempt))  # exponential backoff delay
 
         return wrapped_func
 
@@ -1211,7 +1488,7 @@ def set_sentry():
     Conditions required to send errors (ALL conditions must be met or no errors will be reported):
         - sentry_sdk package is installed
         - sync=True in YOLO settings
-        - pytest is not running
+        - pytest and GitHub Actions are not running
         - running in a pip package installation
         - running in a non-git directory
         - running with rank -1 or 0
@@ -1223,9 +1500,9 @@ def set_sentry():
         or RANK not in {-1, 0}
         or Path(ARGV[0]).name != "yolo"
         or TESTS_RUNNING
-        or not ONLINE
         or not IS_PIP_PACKAGE
         or GIT.is_repo
+        or not is_online()
     ):
         return
     # If sentry_sdk package is not installed then return and do not use Sentry
@@ -1249,6 +1526,7 @@ def set_sentry():
             if exc_type in {KeyboardInterrupt, FileNotFoundError} or "out of memory" in str(exc_value):
                 return None  # do not send event
 
+        event.get("extra", {}).pop("sys.argv", None)
         event["tags"] = {
             "sys_argv": ARGV[0],
             "sys_argv_name": Path(ARGV[0]).name,
@@ -1261,11 +1539,17 @@ def set_sentry():
         dsn="https://888e5a0778212e1d0314c37d4b9aae5d@o4504521589325824.ingest.us.sentry.io/4504521592406016",
         debug=False,
         auto_enabling_integrations=False,
+        # sentry-sdk 3 replaced include_local_variables with data_collection
+        **(
+            {"data_collection": {"stack_frame_variables": False}}
+            if int(sentry_sdk.VERSION.split(".")[0]) >= 3
+            else {"include_local_variables": False}
+        ),
         traces_sample_rate=1.0,
         release=__version__,
         environment="runpod" if is_runpod() else "production",
         before_send=before_send,
-        ignore_errors=[KeyboardInterrupt, FileNotFoundError],
+        ignore_errors=[KeyboardInterrupt, FileNotFoundError, "OutOfMemoryError"],  # torch OOM by name, no torch import
     )
     sentry_sdk.set_user({"id": SETTINGS["uuid"]})  # SHA-256 anonymized UUID hash
 
@@ -1308,22 +1592,29 @@ class JSONDict(dict):
     def _load(self):
         """Load the data from the JSON file into the dictionary."""
         try:
-            if self.file_path.exists():
-                with open(self.file_path) as f:
-                    # Use the base dict update to avoid persisting during reads
-                    super().update(json.load(f))
+            super().update(json.loads(self.file_path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            pass
         except json.JSONDecodeError:
             LOGGER.warning(f"Error decoding JSON from {self.file_path}. Starting with an empty dictionary.")
         except Exception as e:
             LOGGER.error(f"Error reading from {self.file_path}: {e}")
 
     def _save(self):
-        """Save the current state of the dictionary to the JSON file."""
+        """Atomically save the current state of the dictionary to the JSON file."""
+        tmp = None
         try:
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.file_path, "w", encoding="utf-8") as f:
-                json.dump(dict(self), f, indent=2, default=self._json_default)
+            with tempfile.NamedTemporaryFile(
+                "w", dir=self.file_path.parent, prefix=f".{self.file_path.name}.", delete=False, encoding="utf-8"
+            ) as f:
+                tmp = f.name
+                json.dump(self, f, indent=2, default=self._json_default)
+            os.replace(tmp, self.file_path)
         except Exception as e:
+            if tmp:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
             LOGGER.error(f"Error writing to {self.file_path}: {e}")
 
     @staticmethod
@@ -1335,9 +1626,7 @@ class JSONDict(dict):
 
     def __setitem__(self, key, value):
         """Store a key-value pair and persist to disk."""
-        with self.lock:
-            super().__setitem__(key, value)
-            self._save()
+        self.update({key: value})
 
     def __delitem__(self, key):
         """Remove an item and update the persistent storage."""
@@ -1358,9 +1647,31 @@ class JSONDict(dict):
 
     def clear(self):
         """Clear all entries and update the persistent storage."""
+        self._replace({})
+
+    def _replace(self, data):
+        """Replace all entries in a single write."""
         with self.lock:
             super().clear()
+            super().update(data)
             self._save()
+
+
+@contextlib.contextmanager
+def torch_distributed_zero_first(local_rank: int):
+    """Ensure all processes in distributed training wait for the local master (rank 0) to complete a task first."""
+    import torch.distributed as dist
+
+    initialized = dist.is_available() and dist.is_initialized()
+    if local_rank == 0:
+        yield
+    if initialized and local_rank != -1:
+        if dist.get_backend() == "nccl":
+            dist.barrier(device_ids=[torch.cuda.current_device()])
+        else:
+            dist.barrier()
+    if local_rank != 0:
+        yield
 
 
 class SettingsManager(JSONDict):
@@ -1391,22 +1702,17 @@ class SettingsManager(JSONDict):
 
     def __init__(self, file=SETTINGS_FILE, version="0.0.8"):
         """Initialize the SettingsManager with default settings and load user settings."""
-        import hashlib
-        import uuid
-
-        from ultralytics.utils.torch_utils import torch_distributed_zero_first
-
         root = GIT.root or Path()
         datasets_root = (root.parent if GIT.root and is_dir_writeable(root.parent) else root).resolve()
 
         self.file = Path(file)
         self.version = version
-        self.defaults = {
+        self._defaults = {
             "settings_version": version,  # Settings schema version
             "datasets_dir": str(datasets_root / "datasets"),  # Datasets directory
             "weights_dir": str(root / "weights"),  # Model weights directory
             "runs_dir": str(root / "runs"),  # Experiment runs directory
-            "uuid": hashlib.sha256(str(uuid.getnode()).encode()).hexdigest(),  # SHA-256 anonymized UUID hash
+            "uuid": "",  # string type for validation
             "sync": True,  # Enable synchronization
             "api_key": "",  # Ultralytics API Key
             "openai_api_key": "",  # OpenAI API Key
@@ -1424,40 +1730,43 @@ class SettingsManager(JSONDict):
         self.help_msg = (
             f"\nView Ultralytics Settings with 'yolo settings' or at '{self.file}'"
             "\nUpdate Settings with 'yolo settings key=value', i.e. 'yolo settings runs_dir=path/to/dir'. "
-            "For help see https://docs.ultralytics.com/quickstart#ultralytics-settings."
+            "For help see https://docs.ultralytics.com/usage/settings"
         )
 
         with torch_distributed_zero_first(LOCAL_RANK):
             super().__init__(self.file)
 
-            if not self.file.exists() or not self:  # Check if file doesn't exist or is empty
+            if self:
+                self._validate_settings()
+            else:
                 LOGGER.info(f"Creating new Ultralytics Settings v{version} file ✅ {self.help_msg}")
                 self.reset()
 
-            self._validate_settings()
+    @cached_property
+    def defaults(self) -> dict:
+        """Compute the default device ID only when defaults are needed, as getnode() can launch a subprocess."""
+        import hashlib
+        import uuid
+
+        self._defaults["uuid"] = hashlib.sha256(f"{uuid.getnode()}{platform.node()}".encode()).hexdigest()  # MAC + host
+        return self._defaults
 
     def _validate_settings(self):
         """Validate settings and migrate valid values to the current schema."""
-        correct_keys = frozenset(self.keys()) == frozenset(self.defaults.keys())
-        correct_types = all(isinstance(self.get(k), type(v)) for k, v in self.defaults.items())
-        correct_version = self.get("settings_version", "") == self.version
-
-        if not (correct_keys and correct_types and correct_version):
+        valid = {k: v for k, v in self.items() if k in self._defaults and isinstance(v, type(self._defaults[k]))}
+        if not (self.keys() == valid.keys() == self._defaults.keys() and valid["settings_version"] == self.version):
             LOGGER.warning(
                 "Ultralytics settings updated to the latest schema. Existing values were preserved where possible. "
                 f"{self.help_msg}"
             )
-            valid = {k: v for k, v in self.items() if k in self.defaults and isinstance(v, type(self.defaults[k]))}
-            if not re.fullmatch(r"ul_[0-9a-f]{40}", valid.get("api_key", "")):
-                if valid.get("api_key"):
-                    LOGGER.warning(
-                        f"Legacy API key removed. Get a Platform API key from {PLATFORM_URL}/settings?tab=api-keys "
-                        "and run 'yolo login API_KEY'."
-                    )
-                valid["api_key"] = ""  # discard legacy keys, which cannot authenticate with Platform
+            if valid.get("api_key") and not re.fullmatch(r"ul_[0-9a-f]{40}", valid["api_key"]):
+                LOGGER.warning(
+                    f"Legacy API key removed. Get a Platform API key from {PLATFORM_URL}/settings?tab=api-keys "
+                    "and run 'yolo login API_KEY'."
+                )
+                del valid["api_key"]
             valid["settings_version"] = self.version
-            self.clear()
-            self.update({**self.defaults, **valid})
+            self._replace({**self.defaults, **valid})
 
         if self.get("datasets_dir") == self.get("runs_dir"):
             LOGGER.warning(
@@ -1466,33 +1775,32 @@ class SettingsManager(JSONDict):
                 f"Please change one to avoid possible issues during training. {self.help_msg}"
             )
 
-    def __setitem__(self, key, value):
-        """Update one key: value pair."""
-        self.update({key: value})
-
     def update(self, *args, **kwargs):
-        """Update settings, validating keys and types."""
-        for arg in args:
-            if isinstance(arg, dict):
-                kwargs.update(arg)
+        """Update settings, validating keys and types.
+
+        Raises:
+            KeyError: If a key is not a valid Ultralytics setting.
+            TypeError: If a value does not match the type of the setting's default.
+        """
+        kwargs = dict(*args, **kwargs)  # every form dict.update() accepts
         for k, v in kwargs.items():
-            if k not in self.defaults:
+            if k not in self._defaults:
                 raise KeyError(f"No Ultralytics setting '{k}'. {self.help_msg}")
-            t = type(self.defaults[k])
+            t = type(self._defaults[k])
             if not isinstance(v, t):
                 raise TypeError(
                     f"Ultralytics setting '{k}' must be '{t.__name__}' type, not '{type(v).__name__}'. {self.help_msg}"
                 )
-        super().update(*args, **kwargs)
+        super().update(kwargs)
 
     def reset(self):
         """Reset the settings to default and save them."""
-        self.clear()
-        self.update(self.defaults)
+        self._replace(self.defaults)
 
 
+@lru_cache(maxsize=None)
 def deprecation_warn(arg, new_arg=None):
-    """Issue a deprecation warning when a deprecated argument is used, suggesting an updated argument."""
+    """Issue a deprecation warning once per process for a deprecated argument, suggesting an updated argument."""
     msg = f"'{arg}' is deprecated and will be removed in the future."
     if new_arg is not None:
         msg += f" Use '{new_arg}' instead."
@@ -1500,19 +1808,21 @@ def deprecation_warn(arg, new_arg=None):
 
 
 def clean_url(url):
-    """Strip auth from URL, i.e. `https://example.com/path/file.txt?auth` -> `https://example.com/path/file.txt`."""
-    url = Path(url).as_posix().replace(":/", "://")  # Pathlib turns :// -> :/, as_posix() for Windows
-    return unquote(url).split("?", 1)[0]  # '%2F' to '/', split authentication query strings
+    """Strip auth from URL, e.g. `https://example.com/path/file.txt?auth` -> `https://example.com/path/file.txt`."""
+    url = (
+        Path(str(url).split("?", 1)[0]).as_posix().replace(":/", "://", 1)
+    )  # Pathlib turns :// -> :/, as_posix() for Windows
+    return unquote(url)  # '%2F' to '/'
 
 
 def url2file(url):
-    """Convert URL to filename, i.e. `https://example.com/path/file.txt?auth` -> `file.txt`."""
+    """Convert URL to filename, e.g. `https://example.com/path/file.txt?auth` -> `file.txt`."""
     return Path(clean_url(url)).name or "download"
 
 
 def vscode_msg(ext="ultralytics.ultralytics-snippets") -> str:
-    """Display a message to install Ultralytics-Snippets for VS Code if not already installed."""
-    path = (USER_CONFIG_DIR.parents[2] if WINDOWS else USER_CONFIG_DIR.parents[1]) / ".vscode/extensions"
+    """Return a message to install Ultralytics-Snippets for VS Code, or an empty string if already installed."""
+    path = Path.home() / ".vscode/extensions"
     obs_file = path / ".obsolete"  # file tracks uninstalled extensions, while source directory remains
     installed = any(path.glob(f"{ext}*")) and ext not in (obs_file.read_text("utf-8") if obs_file.exists() else "")
     url = "https://docs.ultralytics.com/integrations/vscode"
@@ -1527,22 +1837,15 @@ SETTINGS = SettingsManager()  # initialize settings
 DATASETS_DIR = Path(SETTINGS["datasets_dir"])  # global datasets directory
 WEIGHTS_DIR = Path(SETTINGS["weights_dir"])  # global weights directory
 RUNS_DIR = Path(SETTINGS["runs_dir"])  # global runs directory
-ENVIRONMENT = (
-    "Colab"
-    if IS_COLAB
-    else "Kaggle"
-    if IS_KAGGLE
-    else "Jupyter"
-    if IS_JUPYTER
-    else "Docker"
-    if IS_DOCKER
-    else platform.system()
-)
+ENVIRONMENT = "Colab" if IS_COLAB else "Kaggle" if IS_KAGGLE else "Docker" if IS_DOCKER else platform.system()
 TESTS_RUNNING = is_pytest_running() or is_github_action_running()
 set_sentry()
 
 # Apply monkey patches
 torch.save = torch_save
+if not hasattr(np.issubdtype, "__dict__"):  # NumPy 2.6 builtin, on which TensorFlow fails to set attributes at import
+    # TODO: remove once TensorFlow releases https://github.com/tensorflow/tensorflow/pull/131183
+    np.issubdtype = wraps(np.issubdtype)(lambda arg1, arg2, *, _func=np.issubdtype: _func(arg1, arg2))
 if WINDOWS:
     # Apply cv2 patches for non-ASCII and non-UTF characters in image paths
     cv2.imread, cv2.imwrite, cv2.imshow = imread_unicode, imwrite, imshow

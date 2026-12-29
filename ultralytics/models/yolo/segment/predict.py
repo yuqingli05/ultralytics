@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import torch
+
 from ultralytics.engine.results import Results
 from ultralytics.models.yolo.detect.predict import DetectionPredictor
-from ultralytics.utils import DEFAULT_CFG, ops
+from ultralytics.utils import ops
 
 
 class SegmentationPredictor(DetectionPredictor):
@@ -14,7 +16,7 @@ class SegmentationPredictor(DetectionPredictor):
     prediction results.
 
     Attributes:
-        args (dict): Configuration arguments for the predictor.
+        args (SimpleNamespace): Configuration arguments for the predictor.
         model (torch.nn.Module): The loaded YOLO segmentation model.
         batch (list): Current batch of images being processed.
 
@@ -31,19 +33,7 @@ class SegmentationPredictor(DetectionPredictor):
         >>> predictor.predict_cli()
     """
 
-    def __init__(self, cfg=DEFAULT_CFG, overrides=None, _callbacks: dict | None = None):
-        """Initialize the SegmentationPredictor with configuration, overrides, and callbacks.
-
-        This class specializes in processing segmentation model outputs, handling both bounding boxes and masks in the
-        prediction results.
-
-        Args:
-            cfg (dict): Configuration for the predictor.
-            overrides (dict, optional): Configuration overrides that take precedence over cfg.
-            _callbacks (dict, optional): Dictionary of callback functions to be invoked during prediction.
-        """
-        super().__init__(cfg, overrides, _callbacks)
-        self.args.task = "segment"
+    task = "segment"
 
     def postprocess(self, preds, img, orig_imgs):
         """Apply non-max suppression and process segmentation detections for each image in the input batch.
@@ -97,15 +87,26 @@ class SegmentationPredictor(DetectionPredictor):
             (Results): Result object containing the original image, image path, class names, bounding boxes, and masks.
         """
         if pred.shape[0] == 0:  # save empty boxes
-            masks = None
-        elif self.args.retina_masks:
-            pred[:, :4] = ops.scale_boxes(img.shape[2:], pred[:, :4], orig_img.shape)
-            masks = ops.process_mask_native(proto, pred[:, 6:], pred[:, :4], orig_img.shape[:2])  # NHW
-        else:
-            masks = ops.process_mask(proto, pred[:, 6:], pred[:, :4], img.shape[2:], upsample=True)  # NHW
-            pred[:, :4] = ops.scale_boxes(img.shape[2:], pred[:, :4], orig_img.shape)
-        if masks is not None:
-            keep = masks.amax((-2, -1)) > 0  # only keep predictions with masks
-            if not (all(keep) or getattr(self, "_feats", None) is not None):  # skip filter if native ReID enabled
-                pred, masks = pred[keep], masks[keep]  # indexing is slow
-        return Results(orig_img, path=img_path, names=self.model.names, boxes=pred[:, :6], masks=masks)
+            return Results(orig_img, path=img_path, names=self.model.names, boxes=pred[:, :6])
+        boxes = pred[:, :4].clone()  # in model input pixels
+        pred[:, :4] = ops.scale_boxes(img.shape[2:], pred[:, :4], orig_img.shape)
+        native = self.args.retina_masks or self.args.tile  # masks at the original image size
+        shape = orig_img.shape[:2] if native else tuple(img.shape[2:])
+        if len(pred) * shape[0] * shape[1] <= 1 << (25 if pred.is_cuda else 22):  # a small dense stack is faster
+            if native:
+                masks = ops.process_mask_native(proto, pred[:, 6:], pred[:, :4], shape)  # NHW
+            else:
+                masks = ops.process_mask(proto, pred[:, 6:], boxes, shape, upsample=True)  # NHW
+            keep = masks.amax((-2, -1)) > 0
+        else:  # box-local masks cost the boxes' pixels, not N * H * W
+            rois, masks, keep = ops.process_mask_local(proto, pred[:, 6:], pred[:, :4] if native else boxes, shape)
+            masks = rois, masks, shape
+        result = Results(orig_img, path=img_path, names=self.model.names, boxes=pred[:, :6], masks=masks)
+        if not keep.all():
+            result, pred = result[keep], pred[keep]
+            feats = getattr(self, "_feats", None)
+            if feats is not None and not isinstance(feats, torch.Tensor):
+                result._mask_keep = keep  # Anchor descriptors were sampled before mask filtering.
+        if self.args.mode == "track" and not self.args.tile and len(result):
+            result._mask_proto = proto, pred[:, 6:], img.shape[2:]
+        return result

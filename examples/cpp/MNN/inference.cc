@@ -2,8 +2,10 @@
 
 #include "inference.h"
 
+#include <cstdint>
 #include <memory>
 #include <regex>
+#include <stdexcept>
 
 #include <MNN/Tensor.hpp>
 
@@ -22,15 +24,28 @@ std::vector<int64_t> TensorShape(const MNN::Tensor* t) {
 
 Predictor::Predictor(const Config& config) : config_(config) {
     interpreter_ = MNN::Interpreter::createFromFile(config_.model_path.c_str());
+    if (!interpreter_) throw std::runtime_error("Failed to load MNN model: " + config_.model_path);
 
     MNN::ScheduleConfig schedule;
     schedule.type = MNN_FORWARD_CPU;
     schedule.numThread = config_.threads;
     session_ = interpreter_->createSession(schedule);
+    if (!session_) {
+        MNN::Interpreter::destroy(interpreter_);
+        interpreter_ = nullptr;
+        throw std::runtime_error("Failed to create MNN session");
+    }
     input_ = interpreter_->getSessionInput(session_, nullptr);
+    if (!input_) {
+        MNN::Interpreter::destroy(interpreter_);
+        interpreter_ = nullptr;
+        throw std::runtime_error("Failed to get MNN input tensor");
+    }
 
-    // Parse the bizCode metadata (names, imgsz, and task when present) before resizing.
-    load_metadata(interpreter_->bizCode(), {});
+    // Use the model's static spatial size as fallback, then parse bizCode metadata (names, imgsz, task).
+    if (input_->height() > 0) imgsz_ = input_->height();
+    const char* biz = interpreter_->bizCode();
+    load_metadata(biz ? biz : "");
 
     interpreter_->resizeTensor(input_, {1, 3, imgsz_, imgsz_});
     interpreter_->resizeSession(session_);
@@ -47,7 +62,7 @@ Predictor::Predictor(const Config& config) : config_(config) {
             std::unique_ptr<MNN::Tensor> h(new MNN::Tensor(kv.second, MNN::Tensor::CAFFE));
             shapes.push_back(TensorShape(h.get()));
         }
-        task_ = InferTask(shapes, static_cast<int>(names_.size()));
+        task_ = InferTask(shapes, static_cast<int>(names_.size()), imgsz_);
     }
 }
 
@@ -55,19 +70,12 @@ Predictor::~Predictor() {
     if (interpreter_) MNN::Interpreter::destroy(interpreter_);
 }
 
-void Predictor::load_metadata(const std::string& biz, const std::vector<std::vector<int64_t>>&) {
+void Predictor::load_metadata(const std::string& biz) {
     std::smatch m;
     if (std::regex_search(biz, m, std::regex("\"task\"\\s*:\\s*\"([^\"]+)\""))) task_ = TaskFromString(m[1]);
     if (std::regex_search(biz, m, std::regex("\"imgsz\"\\s*:\\s*\\[\\s*(\\d+)"))) imgsz_ = std::stoi(m[1]);
 
-    names_.clear();
-    std::regex item("['\"]?(\\d+)['\"]?\\s*:\\s*['\"]([^'\"]*)['\"]");
-    for (std::sregex_iterator it(biz.begin(), biz.end(), item), end; it != end; ++it) {
-        int idx = std::stoi((*it)[1].str());
-        if (static_cast<int>(names_.size()) <= idx) names_.resize(idx + 1);
-        names_[idx] = (*it)[2].str();
-    }
-    if (names_.empty()) names_ = CocoNames();
+    names_ = ParseNames(biz, /*from_json=*/true);
 }
 
 std::vector<Result> Predictor::predict(const cv::Mat& image, cv::Mat& semantic) {
@@ -82,7 +90,8 @@ std::vector<Result> Predictor::predict(const cv::Mat& image, cv::Mat& semantic) 
     // Copy every output to a host NCHW tensor and collect a float pointer + shape.
     std::vector<std::shared_ptr<MNN::Tensor>> hosts;
     std::vector<std::vector<int64_t>> shapes;
-    std::vector<const float*> data;
+    std::vector<std::vector<float>> storage;  // integer outputs (semantic class map) converted to float
+    std::vector<const float*> ptrs;
     int main_idx = 0, aux_idx = -1, i = 0;
     for (const auto& kv : interpreter_->getSessionOutputAll(session_)) {
         std::shared_ptr<MNN::Tensor> h(new MNN::Tensor(kv.second, MNN::Tensor::CAFFE));
@@ -90,13 +99,21 @@ std::vector<Result> Predictor::predict(const cv::Mat& image, cv::Mat& semantic) 
         const std::vector<int64_t> shape = TensorShape(h.get());
         hosts.push_back(h);
         shapes.push_back(shape);
-        data.push_back(h->host<float>());
+        if (h->getType() == halide_type_of<uint8_t>()) {
+            storage.emplace_back(h->host<uint8_t>(), h->host<uint8_t>() + h->elementSize());
+            ptrs.push_back(storage.back().data());
+        } else if (h->getType() == halide_type_of<int32_t>()) {
+            storage.emplace_back(h->host<int32_t>(), h->host<int32_t>() + h->elementSize());
+            ptrs.push_back(storage.back().data());
+        } else {
+            ptrs.push_back(h->host<float>());
+        }
         if (shape.size() == 4) aux_idx = i;
         else main_idx = i;
         ++i;
     }
-    if (data.empty()) return {};
-    const float* data = data[main_idx];
+    if (ptrs.empty()) return {};
+    const float* data = ptrs[main_idx];
     const std::vector<int64_t>& shp = shapes[main_idx];
 
     switch (task_) {
@@ -110,7 +127,7 @@ std::vector<Result> Predictor::predict(const cv::Mat& image, cv::Mat& semantic) 
             return PostprocessClassify(data, shp);
         case Task::Segment: {
             if (aux_idx < 0) return {};
-            return PostprocessSegment(data, shp, data[aux_idx], shapes[aux_idx], scale, config_.conf, config_.iou,
+            return PostprocessSegment(data, shp, ptrs[aux_idx], shapes[aux_idx], scale, config_.conf, config_.iou,
                                       imgsz_, image.size());
         }
         case Task::Semantic:

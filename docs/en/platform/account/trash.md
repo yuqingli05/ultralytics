@@ -9,7 +9,7 @@ keywords: Ultralytics Platform, trash, restore, soft delete, recover, deleted it
 
 [Ultralytics Platform](https://platform.ultralytics.com) implements a 30-day soft delete policy, allowing you to recover accidentally deleted projects, datasets, and models. Deleted items are moved to Trash where they can be restored before permanent deletion.
 
-![Ultralytics Platform Settings Trash Tab With Items And Storage Treemap](https://cdn.ul.run/i/1fda3fe06d0527f579017b71afa6a2ff.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Trash Tab With Items And Storage Treemap](https://cdn.ul.run/i/platform-settings-trash-tab-with-items-and-storage-treemap.avif)
 
 ## Soft Delete Policy
 
@@ -30,7 +30,7 @@ Navigate to your Trash:
 1. Go to **Settings** and click the **Trash** tab
 2. Or navigate directly to `/trash` (redirects to `Settings > Trash`)
 
-![Ultralytics Platform Settings Trash Tab Filter By Type Dropdown](https://cdn.ul.run/i/0590e96caff8724036eb5af5d24fa206.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Trash tab filtered to datasets](https://cdn.ul.run/i/platform-settings-trash-tab-filter-by-type-dropdown.avif)
 
 ## Trash Contents
 
@@ -52,7 +52,7 @@ Each item in Trash displays:
 | ------------ | ------------------------------------------------------------------------------- |
 | **Name**     | Original resource name                                                          |
 | **Type**     | Project, Dataset, or Model (color-coded)                                        |
-| **Deleted**  | How long ago the item was deleted                                               |
+| **Deleted**  | How long ago the item was deleted, or the date after a week                     |
 | **Expires**  | Days until permanent deletion (e.g. "30d"), amber under 15 days and red under 8 |
 | **Size**     | Storage used by the item                                                        |
 | **Cascaded** | Child items included, shown as a `+N` badge next to the name                    |
@@ -91,8 +91,6 @@ Recover a deleted item (Editor role or higher in a team workspace):
 2. Find the item you want to restore
 3. Click the **Restore** button (undo icon)
 
-![Ultralytics Platform Settings Trash Tab Restore Button On Item](https://cdn.ul.run/i/2dd74fa1d628c9dc2c1bd7581f299976.avif)<!-- screenshot -->
-
 The item returns to its original location with all data intact.
 
 If the original slug is already taken, the platform restores the item with a unique available slug so you can access it immediately.
@@ -120,8 +118,10 @@ Items in Trash are automatically and permanently deleted after 30 days.
 Permanently delete all items immediately:
 
 1. Navigate to **Settings > Trash**
-2. Click the trash icon in the header
-3. Confirm the action
+2. Click the **Empty trash** (trash) icon in the header
+3. Click **Empty Trash** in the confirmation dialog, which shows how many items will be deleted
+
+The button appears when the selected filter tab lists items, and it empties all of Trash, not only that tab.
 
 !!! warning "Irreversible Action"
 
@@ -137,7 +137,8 @@ To permanently delete one item without waiting:
 
 For projects, permanent deletion also removes related deployments and export files that belong to the deleted workspace
 resources. If a deployment cannot be deleted, the Platform warns you and leaves it
-listed on the [Deployments](../deploy/endpoints.md) page so you can retry from there.
+listed on your profile's [Deployments tab](../deploy/index.md#deployments-tab); open its deployment page to retry
+deletion.
 
 ## Storage and Trash
 
@@ -157,7 +158,7 @@ Items in Trash still count toward your storage quota:
 ## API Access
 
 Access trash programmatically via the [REST API](../api/index.md#trash-api). All three operations live on the same
-`/api/trash` path and operate on the workspace that issued the API key — to manage a team workspace's trash, use an
+`/v1/trash` path and operate on the workspace that issued the API key — to manage a team workspace's trash, use an
 API key from that workspace. The Python examples use the [`ultralytics-platform`](../api/index.md#python-sdk) SDK:
 
 ```python
@@ -170,14 +171,14 @@ client = Platform()  # reads ULTRALYTICS_API_KEY
 
     ```bash
     curl -H "Authorization: Bearer YOUR_API_KEY" \
-      "https://platform.ultralytics.com/api/trash?type=all&page=1&limit=50"
+      "https://api.ultralytics.com/v1/trash?type=all&page=1&limit=50"
     ```
 
     ```python
     trash = client.lifecycle.trash(type="all", page=1, limit=50)
     ```
 
-    `type` accepts `all`, `project`, `dataset`, or `model`. `limit` defaults to 50 and caps at 200. Listing needs
+    `type` accepts `all`, `project`, `dataset`, or `model`. `limit` defaults to 50 and caps at 200; `limit=0` returns every item on one page. Listing needs
     Viewer access or higher.
 
 === "Restore Item"
@@ -186,7 +187,7 @@ client = Platform()  # reads ULTRALYTICS_API_KEY
     curl -X POST -H "Authorization: Bearer YOUR_API_KEY" \
       -H "Content-Type: application/json" \
       -d '{"id": "ITEM_ID", "type": "dataset"}' \
-      https://platform.ultralytics.com/api/trash
+      https://api.ultralytics.com/v1/trash
     ```
 
     ```python
@@ -199,7 +200,7 @@ client = Platform()  # reads ULTRALYTICS_API_KEY
     curl -X DELETE -H "Authorization: Bearer YOUR_API_KEY" \
       -H "Content-Type: application/json" \
       -d '{"id": "ITEM_ID", "type": "dataset"}' \
-      https://platform.ultralytics.com/api/trash
+      https://api.ultralytics.com/v1/trash
     ```
 
     ```python
@@ -212,7 +213,7 @@ client = Platform()  # reads ULTRALYTICS_API_KEY
     curl -X DELETE -H "Authorization: Bearer YOUR_API_KEY" \
       -H "Content-Type: application/json" \
       -d '{"all": true}' \
-      https://platform.ultralytics.com/api/trash
+      https://api.ultralytics.com/v1/trash
     ```
 
     ```python

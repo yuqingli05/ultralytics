@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from copy import copy
 from pathlib import Path
 from typing import Any
 
-from ultralytics.models import yolo
+import torch
+
+from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.tasks import PoseModel
-from ultralytics.utils import DEFAULT_CFG, RANK
+from ultralytics.utils import RANK
+
+from .val import PoseValidator
 
 
-class PoseTrainer(yolo.detect.DetectionTrainer):
+class PoseTrainer(DetectionTrainer):
     """A class extending the DetectionTrainer class for training YOLO pose estimation models.
 
     This trainer specializes in handling pose estimation tasks, managing model training, validation, and visualization
@@ -25,7 +28,7 @@ class PoseTrainer(yolo.detect.DetectionTrainer):
 
     Methods:
         get_model: Retrieve a pose estimation model with specified configuration.
-        set_model_attributes: Set keypoints shape attribute on the model.
+        set_model_attributes: Set keypoint shape, OKS sigmas, and keypoint names on the model.
         get_validator: Create a validator instance for model evaluation.
         plot_training_samples: Visualize training samples with keypoints.
         get_dataset: Retrieve the dataset and ensure it contains required kpt_shape key.
@@ -37,34 +40,20 @@ class PoseTrainer(yolo.detect.DetectionTrainer):
         >>> trainer.train()
     """
 
-    def __init__(self, cfg=DEFAULT_CFG, overrides: dict[str, Any] | None = None, _callbacks: dict | None = None):
-        """Initialize a PoseTrainer object for training YOLO pose estimation models.
-
-        Args:
-            cfg (dict, optional): Default configuration dictionary containing training parameters.
-            overrides (dict, optional): Dictionary of parameter overrides for the default configuration.
-            _callbacks (dict, optional): Dictionary of callback functions to be executed during training.
-
-        Notes:
-            This trainer will automatically set the task to 'pose' regardless of what is provided in overrides.
-            A warning is issued when using Apple MPS device due to known bugs with pose models.
-        """
-        if overrides is None:
-            overrides = {}
-        overrides["task"] = "pose"
-        super().__init__(cfg, overrides, _callbacks)
+    task = "pose"
+    validator_cls = PoseValidator
 
     def get_model(
         self,
         cfg: str | Path | dict[str, Any] | None = None,
-        weights: str | Path | None = None,
+        weights: torch.nn.Module | None = None,
         verbose: bool = True,
     ) -> PoseModel:
         """Get pose estimation model with specified configuration and weights.
 
         Args:
             cfg (str | Path | dict, optional): Model configuration file path or dictionary.
-            weights (str | Path, optional): Path to the model weights file.
+            weights (torch.nn.Module, optional): Pretrained model whose weights are loaded into the new model.
             verbose (bool): Whether to display model information.
 
         Returns:
@@ -85,7 +74,7 @@ class PoseTrainer(yolo.detect.DetectionTrainer):
         return model
 
     def set_model_attributes(self):
-        """Set keypoints shape attribute of PoseModel."""
+        """Set keypoint shape, OKS sigmas, and keypoint names on the PoseModel."""
         super().set_model_attributes()
         self.model.kpt_shape = self.data["kpt_shape"]
         self.model.kpt_oks_sigmas = self.data.get("kpt_oks_sigmas")
@@ -94,12 +83,6 @@ class PoseTrainer(yolo.detect.DetectionTrainer):
             names = list(map(str, range(self.model.kpt_shape[0])))
             kpt_names = {i: names for i in range(self.model.nc)}
         self.model.kpt_names = kpt_names
-
-    def get_validator(self):
-        """Return an instance of the PoseValidator class for validation."""
-        return yolo.pose.PoseValidator(
-            self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks
-        )
 
     def get_dataset(self) -> dict[str, Any]:
         """Retrieve the dataset and ensure it contains the required `kpt_shape` key.

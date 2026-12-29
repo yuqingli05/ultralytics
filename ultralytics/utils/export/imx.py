@@ -7,14 +7,15 @@ import subprocess
 import sys
 import types
 from pathlib import Path
-from shutil import which
+from shutil import rmtree, which
 
 import numpy as np
 import torch
 
 from ultralytics.nn.modules import Detect, Pose, Segment
-from ultralytics.utils import IS_DEBIAN_BOOKWORM, IS_DEBIAN_TRIXIE, IS_RASPBERRYPI, IS_UBUNTU, LOGGER, WINDOWS
+from ultralytics.utils import IS_DEBIAN, IS_DEBIAN_BOOKWORM, IS_RASPBERRYPI, IS_UBUNTU, LOGGER, PREDICT_IOU, WINDOWS
 from ultralytics.utils.checks import check_apt_requirements, check_requirements
+from ultralytics.utils.export.onnx import add_onnx_metadata
 from ultralytics.utils.patches import onnx_export_patch
 from ultralytics.utils.tal import make_anchors
 from ultralytics.utils.torch_utils import copy_attr
@@ -128,15 +129,7 @@ def _inference(self, x: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Te
 def pose_forward(self, x: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Forward pass for imx pose estimation, including keypoint decoding."""
     bs = x[0].shape[0]  # batch size
-    nk_out = getattr(self, "nk_output", self.nk)
-    kpt = torch.cat([self.cv4[i](x[i]).view(bs, nk_out, -1) for i in range(self.nl)], -1)
-
-    # If using Pose26 with 5 dims, convert to 3 dims for export
-    if hasattr(self, "nk_output") and self.nk_output != self.nk:
-        spatial = kpt.shape[-1]
-        kpt = kpt.view(bs, self.kpt_shape[0], self.kpt_shape[1] + 2, spatial)
-        kpt = kpt[:, :, :-2, :]  # Remove sigma_x, sigma_y
-        kpt = kpt.view(bs, self.nk, spatial)
+    kpt = torch.cat([self.cv4[i](x[i]).view(bs, self.nk, -1) for i in range(self.nl)], -1)
     x = Detect.forward(self, x)
     pred_kpt = self.kpts_decode(kpt)
     return *x, pred_kpt.permute(0, 2, 1)
@@ -158,7 +151,7 @@ class NMSWrapper(torch.nn.Module):
         self,
         model: torch.nn.Module,
         score_threshold: float = 0.001,
-        iou_threshold: float = 0.7,
+        iou_threshold: float = PREDICT_IOU,
         max_detections: int = 300,
         task: str = "detect",
     ):
@@ -169,7 +162,7 @@ class NMSWrapper(torch.nn.Module):
             score_threshold (float): Score threshold for non-maximum suppression.
             iou_threshold (float): Intersection over union threshold for non-maximum suppression.
             max_detections (int): The number of detections to return.
-            task (str): Task type, one of 'detect', 'pose', or 'segment'.
+            task (str): Task type, one of 'detect', 'segment', or 'pose'.
         """
         super().__init__()
         self.model = model
@@ -179,7 +172,15 @@ class NMSWrapper(torch.nn.Module):
         self.task = task
 
     def forward(self, images):
-        """Forward pass with model inference and NMS post-processing."""
+        """Forward pass with model inference and NMS post-processing.
+
+        Args:
+            images (torch.Tensor): Input image tensor with shape (B, C, H, W).
+
+        Returns:
+            (tuple[torch.Tensor, ...]): Post-NMS boxes, scores, and labels, followed by keypoints for pose, mask
+                coefficients and prototypes for segment, or the number of valid detections for detect.
+        """
         from edgemdt_cl.pytorch.nms.nms_with_indices import multiclass_nms_with_indices
 
         # model inference
@@ -193,7 +194,7 @@ class NMSWrapper(torch.nn.Module):
             max_detections=self.max_detections,
         )
         if self.task == "pose":
-            kpts = outputs[2]  # (bs, max_detections, kpts 17*3)
+            kpts = outputs[2]  # (bs, num_anchors, nk), e.g. nk=17*3
             out_kpts = torch.gather(kpts, 1, nms_outputs.indices.unsqueeze(-1).expand(-1, -1, kpts.size(-1)))
             return nms_outputs.boxes, nms_outputs.scores, nms_outputs.labels, out_kpts
         if self.task == "segment":
@@ -206,7 +207,7 @@ class NMSWrapper(torch.nn.Module):
 def torch2imx(
     model: torch.nn.Module,
     output_dir: Path | str,
-    conf: float,
+    conf: float | None,
     iou: float,
     max_det: int,
     metadata: dict | None = None,
@@ -217,19 +218,20 @@ def torch2imx(
     """Export YOLO model to IMX format for deployment on Sony IMX500 devices.
 
     This function quantizes a YOLO model using Model Compression Toolkit (MCT) and exports it to IMX format compatible
-    with Sony IMX500 edge devices. It supports both YOLOv8n and YOLO11n models for detection, segmentation, pose
-    estimation, and classification tasks.
+    with Sony IMX500 edge devices. It supports both YOLOv8n and YOLO11n models for detection, segmentation,
+    classification, and pose estimation tasks.
 
     Args:
         model (torch.nn.Module): The YOLO model to export. Must be YOLOv8n or YOLO11n.
         output_dir (Path | str): Directory to save the exported IMX model.
-        conf (float): Confidence threshold for NMS post-processing.
+        conf (float | None): Confidence threshold for NMS post-processing, 0.001 if None.
         iou (float): IoU threshold for NMS post-processing.
         max_det (int): Maximum number of detections to return.
         metadata (dict | None, optional): Metadata to embed in the ONNX model. Defaults to None.
         gptq (bool, optional): Whether to use Gradient-Based Post Training Quantization. If False, uses standard Post
             Training Quantization. Defaults to False.
-        dataset (optional): Representative dataset for quantization calibration. Defaults to None.
+        dataset (DataLoader | Callable, optional): Representative calibration dataloader, or a callable returning one.
+            Defaults to None.
         prefix (str, optional): Logging prefix string. Defaults to "".
 
     Returns:
@@ -237,40 +239,44 @@ def torch2imx(
 
     Raises:
         ValueError: If the model is not a supported YOLOv8n or YOLO11n variant.
+        FileNotFoundError: If the `imxconv-pt` converter binary cannot be found.
 
     Examples:
+        This function is called by the exporter; export through the public API instead
         >>> from ultralytics import YOLO
         >>> model = YOLO("yolo11n.pt")
-        >>> path = torch2imx(model, "output_dir/", conf=0.25, iou=0.7, max_det=300)
+        >>> path = model.export(format="imx")
 
     Notes:
         - Auto-installs Java>=17, model-compression-toolkit, imx500-converter, and related packages if not present
-        - Only supports YOLOv8n and YOLO11n models (detection, segmentation, pose, and classification tasks)
+        - Only supports YOLOv8n and YOLO11n models (detection, segmentation, classification, and pose tasks)
         - Output includes quantized ONNX model, IMX binary, and labels.txt file
     """
-    # Install Java>=17
-    try:
-        java_output = subprocess.run(["java", "--version"], check=True, capture_output=True).stdout.decode()
-        version_match = re.search(r"(?:openjdk|java) (\d+)", java_output)
-        java_version = int(version_match.group(1)) if version_match else 0
-        assert java_version >= 17, "Java version too old"
-    except (FileNotFoundError, subprocess.CalledProcessError, AssertionError):
-        if IS_UBUNTU or IS_DEBIAN_TRIXIE:
-            LOGGER.info(f"\n{prefix} installing Java 21 for Ubuntu...")
-            check_apt_requirements(["openjdk-21-jre"])
-        elif IS_RASPBERRYPI or IS_DEBIAN_BOOKWORM:
-            LOGGER.info(f"\n{prefix} installing Java 17 for Raspberry Pi or Debian ...")
-            check_apt_requirements(["openjdk-17-jre"])
+    # Install Java>=17, checked again after the install so a missing Java fails before the packages and quantization
+    for attempt in range(2):
+        try:
+            java_output = subprocess.run(["java", "--version"], check=True, capture_output=True).stdout.decode()
+            version_match = re.search(r"(?:openjdk|java) (\d+)", java_output)
+            java_version = int(version_match.group(1)) if version_match else 0
+            assert java_version >= 17, "Java version too old"
+            break
+        except (FileNotFoundError, subprocess.CalledProcessError, AssertionError):
+            if attempt:
+                raise OSError("IMX export requires Java>=17, install it with e.g. 'sudo apt install openjdk-21-jre'.")
+            if IS_UBUNTU or (IS_DEBIAN and not IS_DEBIAN_BOOKWORM):  # trixie and newer Debian releases
+                check_apt_requirements(["openjdk-21-jre"])
+            elif IS_RASPBERRYPI or IS_DEBIAN_BOOKWORM:
+                check_apt_requirements(["openjdk-17-jre"])
 
     check_requirements(
         (
-            "model-compression-toolkit>=2.4.1",
-            "edge-mdt-cl<1.1.0",
+            "model-compression-toolkit>=2.4.4",
+            "edge-mdt-cl>=1.1.0",
             "edge-mdt-tpc>=1.2.0",
-            "pydantic<2.12",
+            "imx500-converter[pt]>=3.18.2",
+            "pulp<4",  # MCT 2.5.1 fails with PuLP 4, fixed in SonySemiconductorSolutions/mct-model-optimization#1696
         )
     )
-    check_requirements("imx500-converter[pt]>=3.17.3")
     dataset = dataset() if callable(dataset) else dataset  # resolve lazy dataloader
 
     import model_compression_toolkit as mct
@@ -330,14 +336,15 @@ def torch2imx(
     if model.task != "classify":
         quant_model = NMSWrapper(
             model=quant_model,
-            score_threshold=conf or 0.001,
+            score_threshold=0.001 if conf is None else conf,
             iou_threshold=iou,
             max_detections=max_det,
             task=model.task,
         )
 
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(output_dir).resolve()  # rmtree refuses a symlinked directory
+    rmtree(output_dir, ignore_errors=True)  # a re-export would keep an older export's <stem>_imx.onnx
+    output_dir.mkdir(parents=True)
     onnx_model = output_dir / "model_imx.onnx"
 
     with onnx_export_patch():
@@ -345,12 +352,7 @@ def torch2imx(
             model=quant_model, save_model_path=onnx_model, repr_dataset=representative_dataset_gen
         )
 
-    model_onnx = onnx.load(onnx_model)  # load onnx model
-    for k, v in (metadata or {}).items():
-        meta = model_onnx.metadata_props.add()
-        meta.key, meta.value = k, str(v)
-
-    onnx.save(model_onnx, onnx_model)
+    onnx.save(add_onnx_metadata(onnx.load(onnx_model), metadata), onnx_model)
 
     # Find imxconv-pt binary - check venv bin directory first, then PATH
     bin_dir = Path(sys.executable).parent

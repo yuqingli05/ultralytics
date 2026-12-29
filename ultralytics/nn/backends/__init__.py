@@ -8,6 +8,7 @@ Each backend implements the `BaseBackend` interface and can be used independentl
 
 from .ascend import AscendBackend
 from .axelera import AxeleraBackend
+from .axera import AxeraBackend
 from .base import BaseBackend
 from .coreai import CoreAIBackend
 from .coreml import CoreMLBackend
@@ -17,7 +18,7 @@ from .hailo import HailoBackend
 from .litert import LiteRTBackend
 from .mnn import MNNBackend
 from .ncnn import NCNNBackend
-from .onnx import ONNXBackend, ONNXIMXBackend
+from .onnx import ONNXBackend, ONNXIMXBackend, STEdgeAIBackend
 from .openvino import OpenVINOBackend
 from .paddle import PaddleBackend
 from .pytorch import PyTorchBackend, TorchScriptBackend
@@ -30,6 +31,7 @@ from .triton import TritonBackend
 __all__ = [
     "AscendBackend",
     "AxeleraBackend",
+    "AxeraBackend",
     "BaseBackend",
     "CoreAIBackend",
     "CoreMLBackend",
@@ -46,6 +48,7 @@ __all__ = [
     "PyTorchBackend",
     "QNNBackend",
     "RKNNBackend",
+    "STEdgeAIBackend",
     "TensorFlowBackend",
     "TensorRTBackend",
     "TorchScriptBackend",

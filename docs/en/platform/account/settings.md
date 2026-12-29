@@ -8,24 +8,24 @@ title: Account Settings
 
 # Settings
 
-[Ultralytics Platform](https://platform.ultralytics.com) settings allow you to configure your profile, social links, workspace preferences, and manage your data with GDPR-compliant export and deletion options.
+[Ultralytics Platform](https://platform.ultralytics.com) settings let you configure your profile, social links, and workspace preferences, and manage your data with GDPR-compliant export and deletion options.
 
-Settings is organized into eight tabs (in order): `Profile`, `API Keys`, `Plans`, `Billing`, `Usage`, `Teams`, `Integrations`, and `Trash`.
+Settings is organized into nine tabs (in order): `Profile`, `API Keys`, `Plans`, `Billing`, `Usage`, `Referrals`, `Team`, `Integrations`, and `Trash`.
 
-Settings is workspace-aware. Switch workspaces in the sidebar and every tab — profile, keys, billing, usage, members,
-integrations, and trash — shows data for the workspace you're in. On extra-wide screens a sidebar next to the tabs lists
-your five most recent training charges and payments.
+Settings is workspace-aware. Switch workspaces in the sidebar and the profile, keys, billing, usage, members,
+integrations, and trash tabs show data for the workspace you're in; referrals stay tied to your personal account. On
+extra-wide screens a sidebar next to the tabs lists your five most recent training charges and payments.
 
 ## Profile Tab
 
-The `Profile` tab contains your profile information, social links, data region, security, and account management
-options.
+The `Profile` tab contains your profile information, email, social links, default visibility, data region, connected
+accounts, and account management options.
 
 ### Profile Information
 
 Update your profile information:
 
-![Ultralytics Platform Settings Profile Tab Display Name Bio Company Fields](https://cdn.ul.run/i/679e7eb184fe9db51391b1d3548c9aa2.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Profile Tab Display Name Bio Company Fields](https://cdn.ul.run/i/platform-settings-profile-tab-display-name-bio-company-fields.avif)
 
 | Field                      | Description                                              |
 | -------------------------- | -------------------------------------------------------- |
@@ -34,7 +34,7 @@ Update your profile information:
 | **Company / Organization** | Company or organization name                             |
 | **Primary Use Case**       | Primary application (select from list)                   |
 | **Bio**                    | Short description (minimum 10 characters when filled in) |
-| **Profile Icon**           | Avatar with color, initials, or image                    |
+| **Profile Picture**        | Avatar with color, initials, or image                    |
 
 In a team workspace the same card edits the workspace profile and icon, and requires the Admin role or higher.
 
@@ -65,15 +65,30 @@ In a team workspace the same card edits the workspace profile and icon, and requ
 ### Edit Profile
 
 1. Go to **Settings > Profile**
-2. Update fields (display name, company, use case, bio)
-3. Wait for the **Saved** indicator next to the Profile heading. Changes save automatically about a second after you
-   stop typing — there is no Save button.
+2. Update fields (display name, company, use case, bio, and social links)
+3. Click **Save changes** on the bar that appears at the bottom of the screen once you have unsaved changes, or
+   **Discard** to revert them.
+
+### Early Access
+
+Switch to your personal workspace using the sidebar workspace selector, then open **Settings > Profile**, enable **Early access**, and click **Save changes** to opt in to experimental updates. The preference belongs to your account and follows you into team workspaces. It unlocks **Ultralytics Image 9B** and **Krea 2 Turbo** in [Generate Similar Images](../data/datasets.md#generate-similar-images). [Agents](../agents.md) does not depend on it.
+
+### Default Visibility
+
+The **Default Visibility** switches set whether new projects and new datasets in the current workspace start as Public
+or Private; click **Save changes** to apply them. Each workspace has its own defaults, and in a team workspace only
+owners and admins can change them. Until they are changed, new projects and datasets start Private in Enterprise
+workspaces and Public otherwise. You can still choose the visibility of each new project or dataset when you create it,
+except [On Premise](../integrations/on-premise.md) datasets, which are always private. Clones start private when the
+default is Private and otherwise keep the source's visibility, which you can change in the clone dialog.
+[Roboflow](../integrations/roboflow.md), [Label Studio](../integrations/label-studio.md), and
+[CVAT](../integrations/cvat.md) imports and the projects that remote training creates use the default directly.
 
 ### Social Links
 
 Connect your professional profiles:
 
-![Ultralytics Platform Settings Profile Tab Social Links Grid](https://cdn.ul.run/i/6632010d3fc5d6ffd4045df2e1db0e89.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Profile Tab Social Links Grid](https://cdn.ul.run/i/platform-settings-profile-tab-social-links-grid.avif)
 
 | Platform           | Format         |
 | ------------------ | -------------- |
@@ -87,31 +102,20 @@ Connect your professional profiles:
 
 Social links appear on your public profile page.
 
-### Emails
+### Email
 
-Manage email addresses linked to your account in the `Profile` tab. The Emails card appears on personal accounts only —
-team workspaces have no separate email list.
+The **Email** card on the `Profile` tab of your personal workspace shows your sign-in email with a **Verified** or
+**Unverified** badge, plus a **Company** badge for a verified work address. Team workspaces have no email card.
 
-![Ultralytics Platform Settings Profile Tab Emails Section](https://cdn.ul.run/i/f09baef9e8e5b2ceec2fa688b597eeeb.avif)<!-- screenshot -->
-
-| Action             | Description                                                                |
-| ------------------ | -------------------------------------------------------------------------- |
-| **Add**            | Add a new email address, which immediately sends a 6-digit code            |
-| **Verify**         | Enter the 6-digit code sent to the address (use **Resend** to get another) |
-| **Set as primary** | Set a verified email as your primary address                               |
-| **Remove**         | Remove a non-primary email address                                         |
-
-Each address is labeled with **Primary**, **Verified** or **Unverified**, and **Company** badges.
-
-!!! note "Primary Email"
-
-    Your primary email is used for notifications and account recovery. Only verified emails can be set as primary.
+To change it, enter the new address under **Change email address**, click **Send code**, then enter the 6-digit code
+sent to that address and click **Verify** (**Resend** sends another). The new address replaces the old one for sign-in,
+notifications, and account recovery.
 
 !!! tip "Company Email Bonus"
 
-    Verifying a company or work email address (not gmail.com, outlook.com, and similar consumer domains) adds the
-    remaining $20 of the $25 signup credit to your balance. The bonus is granted once per account. See
-    [Billing](billing.md#free-plan).
+    Changing your email to a verified company or work address (not gmail.com, outlook.com, and similar consumer
+    domains) adds the remaining $20 of the $25 signup credit to your balance. The bonus is granted once per account.
+    See [Billing](billing.md#free-plan).
 
 ### Data Region
 
@@ -127,16 +131,14 @@ View your data region on the `Profile` tab:
 
 ### Security
 
-The `Profile` tab includes a Security card:
-
-- **Two-Factor Authentication**: marked **Coming Soon** in Platform settings
-- **Connected Accounts**: shows the OAuth provider linked to your sign-in
+The `Profile` tab includes a **Connected accounts** card that lists the Google and GitHub accounts linked to your
+sign-in. Click **Connect Google** or **Connect GitHub** to link another provider, or **Disconnect** to remove one.
 
 ### Storage Usage
 
 Monitor your storage consumption on the [`Usage` tab](#usage-tab) and the **Home** page:
 
-![Ultralytics Platform Settings Profile Tab Storage Usage Card](https://cdn.ul.run/i/d4907e21c741a134223d33d80be6f9ed.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Profile Tab Storage Usage Card](https://cdn.ul.run/i/platform-settings-profile-tab-storage-usage-card.avif)
 
 The storage card shows:
 
@@ -149,7 +151,7 @@ The storage card shows:
 | ------------ | ----------------------------------------------------- |
 | **Datasets** | Uploaded images, videos, labels, and annotation files |
 | **Models**   | Trained model checkpoints (`.pt` files)               |
-| **Exports**  | Exported model formats (ONNX, TensorRT, CoreML, etc)  |
+| **Exports**  | Exported model formats (ONNX, TensorRT, CoreML, etc.) |
 
 #### Storage Limits
 
@@ -200,6 +202,7 @@ The export is a single JSON file of metadata — images and model weights are no
 - Profile information
 - Storage usage records
 - Project metadata
+- Saved [Agents](../agents.md) workflows
 - Dataset metadata
 - Model metadata
 - Full activity history
@@ -220,7 +223,8 @@ Permanently delete your account:
     stored files are deleted.
 
 If you own any team workspaces, deletion is refused until you delete those teams or
-[transfer ownership](teams.md#roles-and-permissions) to someone else.
+[transfer ownership](teams.md#roles-and-permissions) to someone else. For a team where you are an owner but not the
+primary owner, ask another owner to change your role.
 
 ##### What's Deleted
 
@@ -232,20 +236,22 @@ If you own any team workspaces, deletion is refused until you delete those teams
 
 #### Team Deletion
 
-In a team workspace the same card reads **Delete Team** and is visible only to the team owner. Remove every non-owner
-member first — the confirmation refuses while other members hold seats — then type `DELETE` to confirm. Team resources
+In a team workspace the same card reads **Delete Team** and is visible only to owners, and only the primary owner
+can complete it. Remove every other member first — the confirmation refuses while other members hold seats — then type `DELETE` to confirm. Team resources
 are deleted automatically.
 
 ## API Keys Tab
 
-The `API Keys` tab lets you create and manage API keys for remote training and inference. Only the workspace owner can
-create, view, or revoke keys — a workspace key acts as the owner. See [API Keys](api-keys.md) for full documentation.
+The `API Keys` tab lets you create and manage API keys for remote training and inference, and stores provider keys for
+Agents, class-prompted annotation, paid image generation, and Roboflow, Label Studio, CVAT, and W&B imports. Only
+workspace owners can view Ultralytics API keys or add, replace, or revoke any key — a workspace key acts as the owner.
+See [API Keys](api-keys.md) for full documentation.
 
 ## Plans Tab
 
 The `Plans` tab lets you compare available plans and upgrade or downgrade your subscription.
 
-![Ultralytics Platform Settings Plans Tab Free Pro Enterprise Comparison](https://cdn.ul.run/i/4687f31bbcab35be3b474784751759e5.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Plans Tab Free Pro Enterprise Comparison](https://cdn.ul.run/i/platform-settings-plans-tab-free-pro-enterprise-comparison.avif)
 
 {% include "macros/platform-plan-comparison.md" %}
 
@@ -263,15 +269,17 @@ See [Billing](billing.md) for detailed plan information, pricing, and upgrade in
 ## Billing Tab
 
 The `Billing` tab is where you manage credits, payment methods, and review transaction history. Credits pay for
-metered cloud training.
+metered compute: cloud training, batch annotation, and custom-resource endpoint uptime.
 
-![Ultralytics Platform Settings Billing Tab Credit Balance And Plan Card](https://cdn.ul.run/i/8deb4532660afd808780789930cfbeb6.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Billing Tab Credit Balance And Plan Card](https://cdn.ul.run/i/platform-settings-billing-tab-credit-balance-and-plan-card.avif)
 
 From this tab you can:
 
 - **View your current plan** and cancel, resume, or upgrade it from the plan card
 - **View credit balance** and monitor remaining credits
 - **Add credits** via manual top-up (presets from $10–$500 or custom amounts of $5–$1,000)
+- **Redeem a promo code** you did not apply at signup (personal workspaces only; see
+  [Redeem a Promo Code](billing.md#redeem-a-promo-code))
 - **Enable auto top-up** to automatically add credits when your balance falls below a threshold, reducing the chance of
   training interruption
 - **Manage payment methods** and set the default card used for top-ups and renewals
@@ -284,54 +292,85 @@ From this tab you can:
     The estimate is a balance check, not a credit reservation; GPU usage is metered against your balance while the run
     is in progress and settled when it ends.
 
-In a team workspace, billing actions require the Admin role or higher. Other members can view the balance but see no
-top-up, card, or address controls.
+In a team workspace, plan changes require the Admin role or higher. Top-ups, payment methods, the billing address, and the transaction history require the Admin role or higher, or an [add-on](teams.md#roles-and-permissions) that grants them. Other members can view only the plan and balance.
 
 See [Billing](billing.md) for full documentation on credits, payment, and plan management.
 
 ## Usage Tab
 
-The `Usage` tab charts credit spend and storage for the active workspace.
+The `Usage` tab shows usage and spend for the active workspace by UTC day, next to its storage.
 
-- **Stat cards**: current balance, total spend, usage events, and average cost per event for the selected period
-- **Spend over time**: a daily or monthly bar chart of settled usage spend
-- **Group by**: no grouping, spend category, GPU type, user, API key, or dataset — applied to both the bar chart and
-  the share-of-spend pie chart
+![Ultralytics Platform Settings Usage Tab Dashboard](https://cdn.ul.run/i/platform-settings-usage-tab-dashboard.avif)
+
+- **Stat cards**: **Spend** for the period, with the current balance under it; **Requests**, the [`POST /v1/predict`](../api/index.md#run-an-annotation-model) calls and the images of [Batch Annotation](../data/annotation.md#batch-annotation) and whole-dataset face blurring runs, with the success rate and average API response time when the period has successful API calls; **Tokens**, the input and output tokens of language models; and **Errors**, their share of requests and how many were rate limited (`429`). Click a card to chart that metric. Team workspaces add a **Users** card, the number of distinct accounts with recorded usage; click it to group by user.
+- **Over time chart**: daily or monthly totals of the selected metric, set with **Interval**
+- **Group by**: category (the default), model, API key, user, status code, GPU type, or dataset — applied to the chart,
+  the share pie chart, and the table
+- **Usage table**: requests, errors, input and output tokens, and spend per group. Grouped by user, rows of identified
+  members link to their profiles and a requests column is added per category, such as **Auto-Annotation requests** and
+  **Inference requests**; grouped by model, rows for Platform-hosted annotation models and your project models link to
+  the model; grouped by status code, each code has a short explanation, such as **Too many requests** for `429`. **Export data** downloads the table as CSV or JSON, with one row per period and group
 - **Date range**: any custom range, defaulting to the last 30 days
 - **Storage card**: the same storage breakdown shown on the **Home** page (see [Storage Usage](#storage-usage))
 
-Grouping by user or API key makes it easy to see which team member or automation is consuming a shared team balance.
+Predict API requests and the images of Batch Annotation and face blurring runs, with their tokens and errors, and
+Predict API spend appear up to ten minutes after they run. Model predictions you run in the
+[annotation editor](../data/annotation.md#smart-annotation) with **Predict** or **Annotate similar** count as
+**Auto-Annotation** requests in your personal workspace's `Usage` tab, even on a team's dataset, and add no spend.
 
-## Teams Tab
+In a team workspace, grouping by API key shows which automation sent requests; grouped by user, requests appear under
+**Not recorded**, and member rows show charges such as training. Spend and usage require the Admin role or higher, or an
+[add-on](teams.md#roles-and-permissions) with access to invoices. Other members see only the storage card.
 
-The `Teams` tab lets you manage workspace members, roles, and invitations. Member seats are available on
-[Pro and Enterprise plans](billing.md#plans) — on the Free plan the tab shows the roles reference and an
-**Upgrade to Pro** button instead of an invite control.
+## Referrals Tab
 
-![Ultralytics Platform Teams Member List With Roles](https://cdn.ul.run/i/b680a4b6f2db15b3a34bc19adab8515e.avif)<!-- screenshot -->
+The `Referrals` tab holds your personal referral link under the heading **Give $10, get $10**. Click **Copy link** and
+share it anywhere — the code is applied automatically at signup.
 
-The member card header shows the workspace name, plan badge, your own role, and a seat summary such as
+![Ultralytics Platform Settings Referrals Tab](https://cdn.ul.run/i/platform-settings-referrals-tab.avif)
+
+- A friend who signs up with your link gets $10 in bonus credits, on top of the usual
+  [signup credit](billing.md#free-plan), once their paid top-ups on their personal account reach $20
+- You get $10 at the same time; Pro subscriptions and team payments do not count toward the $20
+- Rewards land in your Platform balance as [Promo Bonus](billing.md#transaction-types) transactions
+- Each link covers up to 10 friends ($100 in rewards); the tab counts signups, qualified referrals, earned credit, and
+  signups used
+
+Referral rewards apply to new users only, one code per person. You cannot refer yourself or accounts you control, and
+the rewards are Platform credits with no cash value that cannot be transferred. A refund that drops a friend's paid
+top-ups below $20 reverses both rewards, and that friend cannot earn another one.
+
+## Team Tab {#teams-tab}
+
+The `Team` tab lets you manage workspace members, roles, and invitations. Member seats are available on
+[Pro and Enterprise plans](billing.md#plans) — on the Free plan, **Invite** opens the
+**Upgrade to Pro** dialog.
+
+![Ultralytics Platform Teams Member List With Roles](https://cdn.ul.run/i/platform-teams-member-list-with-roles.avif)
+
+The member card header shows the workspace name, plan badge, username, and a seat summary such as
 `3 of 5 seats used · 2 available (includes 1 pending invite)`.
 
 ### Roles and Permissions
 
 {% include "macros/platform-team-roles.md" %}
 
-The tab also renders a full permission matrix covering resource access, member management, billing, and ownership
-transfer. See [Teams](teams.md#roles-and-permissions) for the same matrix.
+The **Roles** tab lists the permissions of every role and add-on, and **Compare** shows them side by side. See
+[Teams](teams.md#roles-and-permissions) for a summary.
 
 ### Manage Members
 
 Owners and admins can manage the team from the actions menu on each row:
 
 - **Invite members** via email (invites expire after 14 days; pending invites reserve a seat)
-- **Change roles**: **Set as Admin**, **Set as Editor**, or **Set as Viewer** — only the owner can assign or remove the
-  Admin role, and no one can act on a member at or above their own role
+- **Edit access**: change a member's access level and add-ons — only owners can assign or remove the Admin and Owner
+  roles, and no one can change the primary owner
 - **Remove from team**: removes the member immediately
-- **Leave team**: any member can leave their own team, which returns them to their personal workspace
-- **Cancel invite** / **Resend invite**: cancel a pending invitation to free its seat, or rotate its token and restart
+- **Leave team**: any member except an owner can leave the team, which returns them to their personal workspace
+- **Cancel invitation** / **Resend invitation**: cancel a pending invitation to free its seat, or rotate its token and restart
   the 14-day window
-- **Transfer ownership**: transfer workspace ownership to another member (Owner only; you become an Admin)
+- **Transfer ownership**: make another member the primary owner of a team workspace (primary owner only; you become an
+  Admin)
 
 ### Shared Resources
 
@@ -351,8 +390,7 @@ See [Teams](teams.md) for full documentation on team creation, switching workspa
 
 ## Integrations Tab
 
-The `Integrations` tab is a searchable list, grouped into three categories, of external services you can connect to the
-active workspace.
+Search the `Integrations` tab by service name or browse by category.
 
 **Infrastructure**
 
@@ -361,17 +399,22 @@ active workspace.
 - **Google Cloud Storage** — use datasets stored in GCS without uploading a copy. See [Google Cloud Storage](../integrations/google-cloud-storage.md).
 - **Azure Blob Storage** — use datasets stored in Azure without uploading a copy. See [Azure Blob Storage](../integrations/azure-blob-storage.md).
 
+**Access**
+
+- **AI assistants** — review the [permissions](../mcp.md#permissions) you granted each app and click **Disconnect** to revoke access. Jobs the app already started continue running. To change permissions, [connect again from the app](../mcp.md#connect).
+
 **Notifications**
 
-- **Slack** — send selected training, export, and deployment results to a [Slack channel](../integrations/slack.md).
+- **Slack** — send selected training, export, auto-annotation, and deployment results to a [Slack channel](../integrations/slack.md).
 
 **Imports**
 
+- **Weights & Biases** — select W&B projects and [import their YOLO checkpoints](../integrations/weights-biases.md) using a W&B API key.
 - **Roboflow** — preview and import annotated datasets from a [Roboflow](../integrations/roboflow.md) workspace using a Roboflow API key.
 - **Labelbox** — upload a [Labelbox](../integrations/labelbox.md) NDJSON export directly, with no key to connect.
-- **LabelMe** — export offline annotations to YOLO format and upload the archive using the [LabelMe guide](../integrations/labelme.md).
-- **CVAT** — marked **Coming Soon**; upload a CVAT Ultralytics YOLO export today. See [CVAT](../integrations/cvat.md).
-- **Label Studio** — marked **Coming Soon**; upload a Label Studio "YOLO with Images" export today. See [Label Studio](../integrations/label-studio.md).
+- **LabelMe** — upload a zipped folder of LabelMe JSON annotations and their images directly, with no conversion or key. See the [LabelMe guide](../integrations/labelme.md).
+- **CVAT** — preview and import projects and tasks from [CVAT](../integrations/cvat.md) Online using an access token that the workspace owner connects, or upload an export from self-hosted CVAT.
+- **Label Studio** — preview and import projects from hosted [Label Studio](../integrations/label-studio.md) using an access token that the workspace owner connects.
 
 !!! note "Cloud Storage Requires a Paid Plan"
 
@@ -384,7 +427,7 @@ See [Integrations](../integrations/index.md) for the full list of supported serv
 
 The `Trash` tab shows all deleted items and lets you restore or permanently remove them. Deleted items follow a 30-day soft delete policy before automatic permanent deletion.
 
-![Ultralytics Platform Settings Trash Tab With Items And Storage Treemap](https://cdn.ul.run/i/1fda3fe06d0527f579017b71afa6a2ff.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Trash Tab With Items And Storage Treemap](https://cdn.ul.run/i/platform-settings-trash-tab-with-items-and-storage-treemap.avif)
 
 From this tab you can:
 
@@ -416,11 +459,9 @@ Feedback is private and sent directly to the Ultralytics team to help prioritize
 
 ### How do I change my email?
 
-Manage your email addresses directly on the platform:
-
-1. Go to **Settings > Profile**
-2. Scroll to the **Emails** section
-3. Add a new email, enter the 6-digit code sent to it, then click **Set as primary**
+1. In your personal workspace, go to **Settings > Profile**
+2. In the **Email** card, enter the new address and click **Send code**
+3. Enter the 6-digit code sent to it and click **Verify**
 
 ### How do I change my password?
 
@@ -431,8 +472,8 @@ If you signed up with email and password, use the password reset flow on the sig
 
 ### Is two-factor authentication available?
 
-Platform currently marks two-factor authentication as **Coming Soon** in its Security card. If you sign in through
-Google or GitHub, configure multi-factor authentication with that provider.
+Platform settings do not include a two-factor authentication option. If you sign in through Google or GitHub, configure
+multi-factor authentication with that provider.
 
 ### How long until deleted data is removed?
 

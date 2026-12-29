@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
@@ -31,37 +32,41 @@ def torch2ncnn(
 
     Returns:
         (str): Path to the exported ``_ncnn_model`` directory.
+
+    Raises:
+        RuntimeError: If NCNN cannot load the converted model.
     """
     from ultralytics.utils.checks import check_requirements
 
     check_requirements("ncnn", cmds="--no-deps")  # no deps to avoid installing opencv-python
-    # Pin until PNNX 20260704 NCNN inference segfault is fixed: https://github.com/pnnx/pnnx/issues/293
-    check_requirements("pnnx==20260526")
+    # NCNN inference crashes with models from PNNX 20260704: https://github.com/pnnx/pnnx/issues/293
+    check_requirements("pnnx!=20260704")
     import ncnn
     import pnnx
 
     LOGGER.info(f"\n{prefix} starting export with NCNN {ncnn.__version__} and PNNX {pnnx.__version__}...")
     output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    param = (output_dir / "model.ncnn.param").as_posix()
+    weights = (output_dir / "model.ncnn.bin").as_posix()
+    with TemporaryDirectory() as tmp:
+        # PNNX export calls torch.jit.trace, removed in torch 2.16. Pass the traced file directly.
+        path = (Path(tmp) / "model.pt").as_posix()
+        torch.jit._trace.trace(model.eval(), im).save(path)
+        pnnx.convert(
+            path,
+            inputs=im,
+            fp16=quantize == 16,
+            device=device.type if device is not None else "cpu",
+            ncnnparam=param,
+            ncnnbin=weights,
+            ncnnpy=(output_dir / "model_ncnn.py").as_posix(),
+        )
 
-    ncnn_args = {
-        "ncnnparam": (output_dir / "model.ncnn.param").as_posix(),
-        "ncnnbin": (output_dir / "model.ncnn.bin").as_posix(),
-        "ncnnpy": (output_dir / "model_ncnn.py").as_posix(),
-    }
-    pnnx_args = {
-        "ptpath": (output_dir / "model.pt").as_posix(),
-        "pnnxparam": (output_dir / "model.pnnx.param").as_posix(),
-        "pnnxbin": (output_dir / "model.pnnx.bin").as_posix(),
-        "pnnxpy": (output_dir / "model_pnnx.py").as_posix(),
-        "pnnxonnx": (output_dir / "model.pnnx.onnx").as_posix(),
-    }
-
-    output_dir.mkdir(parents=True, exist_ok=True)  # make ncnn_model directory
-    device_type = device.type if device is not None else "cpu"
-    pnnx.export(model, inputs=im, **ncnn_args, **pnnx_args, fp16=quantize == 16, device=device_type)
-
-    for f_debug in ("debug.bin", "debug.param", "debug2.bin", "debug2.param", *pnnx_args.values()):
-        Path(f_debug).unlink(missing_ok=True)
+    # PNNX exits cleanly even when NCNN cannot load its output
+    net = ncnn.Net()
+    if net.load_param(param) or net.load_model(weights):
+        raise RuntimeError("NCNN failed to load the exported model, it may contain layers NCNN does not support.")
 
     if metadata:
         YAML.save(output_dir / "metadata.yaml", metadata)  # add metadata.yaml

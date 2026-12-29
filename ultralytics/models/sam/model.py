@@ -33,7 +33,8 @@ class SAM(Model):
 
     Attributes:
         model (torch.nn.Module): The loaded SAM model.
-        is_sam2 (bool): Indicates whether the model is SAM2 variant.
+        is_sam2 (bool): Indicates whether the model is a SAM2 variant.
+        is_sam3 (bool): Indicates whether the model is a SAM3 variant.
         task (str): The task type, set to "segment" for SAM models.
 
     Methods:
@@ -56,7 +57,7 @@ class SAM(Model):
         Raises:
             NotImplementedError: If the model file extension is not .pt or .pth.
         """
-        if model and Path(model).suffix not in {".pt", ".pth"}:
+        if model and Path(model).suffix.lower() not in {".pt", ".pth"}:
             raise NotImplementedError("SAM prediction requires pre-trained *.pt or *.pth model.")
         self.is_sam2 = "sam2" in Path(model).stem
         self.is_sam3 = "sam3" in Path(model).stem
@@ -71,7 +72,7 @@ class SAM(Model):
 
         Examples:
             >>> sam = SAM("sam_b.pt")
-            >>> sam._load("path/to/custom_weights.pt")
+            >>> sam._load("path/to/sam_b.pt")
         """
         if self.is_sam3:
             from .build_sam3 import build_interactive_sam3
@@ -95,7 +96,7 @@ class SAM(Model):
             **kwargs (Any): Additional keyword arguments for prediction.
 
         Returns:
-            (list): The model predictions.
+            (list[Results] | Generator[Results]): The model predictions, as a generator if `stream=True`.
 
         Examples:
             >>> sam = SAM("sam_b.pt")
@@ -124,7 +125,7 @@ class SAM(Model):
             **kwargs (Any): Additional keyword arguments to be passed to the predict method.
 
         Returns:
-            (list): The model predictions, typically containing segmentation masks and other relevant information.
+            (list[Results] | Generator[Results]): The model predictions, as a generator if `stream=True`.
 
         Examples:
             >>> sam = SAM("sam_b.pt")
@@ -141,12 +142,12 @@ class SAM(Model):
             verbose (bool): If True, prints the information to the console.
 
         Returns:
-            (tuple): A tuple containing the model's information (string representations of the model).
+            (tuple | None): Tuple of (layers, parameters, gradients, GFLOPs) if `verbose=True`, otherwise None.
 
         Examples:
             >>> sam = SAM("sam_b.pt")
             >>> info = sam.info()
-            >>> print(info[0])  # Print summary information
+            >>> print(info[0])  # Print number of layers
         """
         return model_info(self.model, detailed=detailed, verbose=verbose)
 
@@ -156,7 +157,8 @@ class SAM(Model):
 
         Returns:
             (dict[str, dict[str, type[Predictor]]]): A dictionary mapping the 'segment' task to its corresponding
-                Predictor class. For SAM2 models, it maps to SAM2Predictor, otherwise to the standard Predictor.
+                Predictor class. SAM2 models map to SAM2Predictor, SAM3 models to SAM3Predictor, and all others to the
+                standard Predictor.
 
         Examples:
             >>> sam = SAM("sam_b.pt")

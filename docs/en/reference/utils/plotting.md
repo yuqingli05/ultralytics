@@ -32,7 +32,15 @@ keywords: ultralytics, plotting, utilities, documentation, data visualization, a
 
 <br><br><hr><br>
 
+## ::: ultralytics.utils.plotting._text_patch
+
+<br><br><hr><br>
+
 ## ::: ultralytics.utils.plotting.plot_labels
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.plotting._obb_crops
 
 <br><br><hr><br>
 
@@ -44,15 +52,15 @@ keywords: ultralytics, plotting, utilities, documentation, data visualization, a
 
 <br><br><hr><br>
 
+## ::: ultralytics.utils.plotting._read_results_csv
+
+<br><br><hr><br>
+
 ## ::: ultralytics.utils.plotting.plot_results
 
 <br><br><hr><br>
 
 ## ::: ultralytics.utils.plotting.plot_multitrain_results
-
-<br><br><hr><br>
-
-## ::: ultralytics.utils.plotting.plt_color_scatter
 
 <br><br><hr><br>
 

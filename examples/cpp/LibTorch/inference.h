@@ -16,7 +16,7 @@ namespace yolo {
 struct Config {
     std::string model_path = "yolo26n.torchscript";
     float conf = 0.25f;  // confidence threshold
-    float iou = 0.45f;   // NMS IoU threshold (grid models only)
+    float iou = 0.5f;    // NMS IoU threshold (grid models only)
     bool cuda = false;   // use CUDA if the LibTorch build and a device are available
 };
 
@@ -40,6 +40,7 @@ class Predictor {
     Config config_;
     int imgsz_ = 640;
     Task task_ = Task::Detect;
+    bool input_fp16_ = false;
     std::vector<std::string> names_;
 
     torch::jit::script::Module module_;

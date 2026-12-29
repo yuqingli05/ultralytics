@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import gc
 import math
@@ -16,27 +17,35 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.fusion import fuse_conv_bn_weights
+from torch.utils._pytree import tree_flatten
 
 from ultralytics import __version__
 from ultralytics.utils import (
+    ARM64,
     DEFAULT_CFG_DICT,
     DEFAULT_CFG_KEYS,
-    LOCAL_RANK,
+    IS_JUPYTER,
+    LINUX,
     LOGGER,
+    MACOS,
     NUM_THREADS,
     PYTHON_VERSION,
     TORCH_VERSION,
     TORCHVISION_VERSION,
     WINDOWS,
     colorstr,
+    cpu_threads,
+    torch_distributed_zero_first,  # noqa: F401, other modules import it from here
 )
-from ultralytics.utils.checks import check_requirements, check_version
+from ultralytics.utils.checks import check_version
 from ultralytics.utils.cpu import CPUInfo
 from ultralytics.utils.patches import torch_load
+
+# Pinned XPU batches can be released before an asynchronous host-to-device copy finishes.
+BLOCKING_TRANSFER_DEVICES = frozenset({"cpu", "mps", "xpu"})
 
 # Version checks (all default to version>=min_version)
 TORCH_1_9 = check_version(TORCH_VERSION, "1.9.0")
@@ -45,18 +54,20 @@ TORCH_1_11 = check_version(TORCH_VERSION, "1.11.0")
 TORCH_1_13 = check_version(TORCH_VERSION, "1.13.0")
 TORCH_2_0 = check_version(TORCH_VERSION, "2.0.0")
 TORCH_2_1 = check_version(TORCH_VERSION, "2.1.0")
+TORCH_2_2 = check_version(TORCH_VERSION, "2.2.0")
 TORCH_2_3 = check_version(TORCH_VERSION, "2.3.0")
 TORCH_2_4 = check_version(TORCH_VERSION, "2.4.0")
 TORCH_2_5 = check_version(TORCH_VERSION, "2.5.0")
 TORCH_2_7 = check_version(TORCH_VERSION, "2.7.0")
 TORCH_2_8 = check_version(TORCH_VERSION, "2.8.0")
 TORCH_2_9 = check_version(TORCH_VERSION, "2.9.0")
-TORCH_2_10 = check_version(TORCH_VERSION, "2.10.0")
-TORCH_2_12 = check_version(TORCH_VERSION, "2.12.0")
+TORCH_2_13 = check_version(TORCH_VERSION, "2.13.0")
 TORCHVISION_0_10 = check_version(TORCHVISION_VERSION, "0.10.0")
 TORCHVISION_0_11 = check_version(TORCHVISION_VERSION, "0.11.0")
 TORCHVISION_0_13 = check_version(TORCHVISION_VERSION, "0.13.0")
 TORCHVISION_0_18 = check_version(TORCHVISION_VERSION, "0.18.0")
+# channels_last default on CUDA: Windows measured 3x slower (#26105), ROCm 90x on W7900D and 1.09x on MI300X (#27257)
+CUDA_NHWC = TORCH_1_11 and not WINDOWS and not torch.version.hip
 if WINDOWS and check_version(TORCH_VERSION, "==2.4.0"):  # reject version 2.4.0 on Windows
     LOGGER.warning(
         "Known issue with torch==2.4.0 on Windows with CPU, recommend upgrading to torch>=2.4.1 to resolve "
@@ -68,19 +79,6 @@ def get_torch_device_backend(device: torch.device | str):
     """Return the PyTorch module that owns the selected device backend."""
     device_type = getattr(device, "type", str(device).split(":")[0])
     return torch.get_device_module(device_type) if hasattr(torch, "get_device_module") else getattr(torch, device_type)
-
-
-@contextmanager
-def torch_distributed_zero_first(local_rank: int):
-    """Ensure all processes in distributed training wait for the local master (rank 0) to complete a task first."""
-    initialized = dist.is_available() and dist.is_initialized()
-    use_ids = initialized and dist.get_backend() == "nccl"
-
-    if initialized and local_rank not in {-1, 0}:
-        dist.barrier(device_ids=[torch.cuda.current_device()]) if use_ids else dist.barrier()
-    yield
-    if initialized and local_rank == 0:
-        dist.barrier(device_ids=[torch.cuda.current_device()]) if use_ids else dist.barrier()
 
 
 def smart_inference_mode(mode=True):
@@ -119,13 +117,17 @@ def autocast(enabled: bool | torch.dtype, device: str = "cuda"):
     Returns:
         (torch.amp.autocast): The appropriate autocast context manager.
 
+    Raises:
+        RuntimeError: If bfloat16 is requested without torch>=1.13 and a CUDA device with native bfloat16 support.
+
     Examples:
+        >>> from ultralytics.utils.torch_utils import autocast
         >>> with autocast(enabled=True):
         ...     # Your mixed precision operations here
         ...     pass
 
     Notes:
-        Uses `torch.amp.autocast` on torch>=1.13 and the backend-specific AMP context on older releases.
+        Uses `torch.autocast` on torch>=1.10 and the backend-specific AMP context on older releases.
     """
     dtype = enabled if isinstance(enabled, torch.dtype) else None
     enabled = bool(enabled)
@@ -145,23 +147,23 @@ def autocast(enabled: bool | torch.dtype, device: str = "cuda"):
         import torch_npu
 
         return torch_npu.npu.amp.autocast(enabled=enabled, **kwargs)
-    if TORCH_1_13:
+    if TORCH_1_10:
         if device == "mps" and not TORCH_2_5:  # MPS autocast added in torch 2.5.0, errors on older versions
             device, enabled = "cpu", False
-        return torch.amp.autocast(device, enabled=enabled, **kwargs)
+        return torch.autocast(device, enabled=enabled, **kwargs)
     else:
-        return torch.cuda.amp.autocast(enabled)
+        return torch.cuda.amp.autocast(enabled and device == "cuda")
 
 
 @functools.lru_cache
 def get_cpu_info():
-    """Return a string with system CPU information, i.e. 'Apple M2'."""
+    """Return a string with system CPU information, e.g. 'Apple M2'."""
     return CPUInfo.name()
 
 
 @functools.lru_cache
 def get_gpu_info(index):
-    """Return a string with system GPU information, i.e. 'Tesla T4, 15102MiB'."""
+    """Return a string with system GPU information, e.g. 'Tesla T4, 15102MiB'."""
     properties = torch.cuda.get_device_properties(index)
     return f"{properties.name}, {properties.total_memory / (1 << 20):.0f}MiB"
 
@@ -191,63 +193,67 @@ def parse_device(device: str | int | list | tuple | torch.device = "") -> str:
         persisted under one environment (e.g. resumed checkpoint args) address the same physical GPUs only in that
         environment.
     """
-    if isinstance(device, torch.device):
-        if device.type == "cuda" and device.index is None:
-            return ""  # indexless torch.device('cuda') means the current CUDA device, i.e. the '' default request
-        if device.type in {"npu", "xpu"}:
-            return device.type if device.index is None else f"{device.type}:{device.index}"
+    if isinstance(device, torch.device) and device.type == "cuda" and device.index is None:
+        return ""  # indexless torch.device("cuda") means the current CUDA device
     device = str(device).lower()
+    if device in {"", "cpu", "mps", "mps:0"}:
+        return device
     for remove in "cuda:", "none", "(", ")", "[", "]", "'", " ":
-        device = device.replace(remove, "")  # to string, 'cuda:0' -> '0' and '(0, 1)' -> '0,1'
+        device = device.replace(remove, "")
     if device == "cuda":
         device = "0"
-    for backend in ("npu", "xpu"):
-        if device.startswith(backend):
-            indices = device[len(backend) :].lstrip(":").replace(f"{backend}:", "")
-            indices = ",".join(str(int(x)) if x.isdigit() else x for x in indices.split(",") if x)
-            return f"{backend}:{indices}" if indices else backend
-    device = ",".join(str(int(x)) if x.isdigit() else x for x in device.split(",") if x)  # "0,,01" -> "0,1"
-    # Visible physical ids normalized like requested ids and truncated to the torch device count, mirroring CUDA's
-    # atoi-style parsing and its stop at the first invalid CVD entry
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").replace(" ", "")
-    visible = [str(int(x)) if x.isdigit() else x for x in cvd.split(",") if x][: torch.cuda.device_count()]
-    indices = [x for x in device.split(",") if x.isdigit()]  # requested ids, excluding '-1' and non-numeric tokens
-    if indices and all(x in visible for x in indices) and any(int(x) >= torch.cuda.device_count() for x in indices):
-        # Ids exceeding the torch device count can only be physical GPU ids under an external CUDA_VISIBLE_DEVICES
-        # restriction -> translate to torch indices; in-range ids are torch indices, keeping repeated parses stable
-        device = ",".join(str(visible.index(x)) if x.isdigit() else x for x in device.split(","))
-    if "-1" in device:
+    elif device.startswith("cpu:") and device[4:].isdigit():
+        return "cpu"
+
+    backend = device[:3] if device.startswith(("npu", "xpu")) else ""
+    if backend:
+        device = device[3:].lstrip(":").replace(f"{backend}:", "")
+    parts = [str(int(x)) if x.isdigit() else x for x in device.split(",") if x]
+    if backend:
+        return f"{backend}:{','.join(parts)}" if parts else backend
+
+    # Only numeric CUDA requests need the visible GPU list. Counting GPUs initializes CUDA.
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible = []
+    if cvd and any(x.isdigit() or x == "-1" for x in parts):
+        visible = [str(int(x)) if x.isdigit() else x for x in cvd.replace(" ", "").split(",") if x]
+        n = torch.cuda.device_count()
+        visible = visible[:n]  # CUDA stops at the first invalid entry
+        indices = [x for x in parts if x.isdigit()]
+        if all(x in visible for x in indices) and any(int(x) >= n for x in indices):
+            # In-range ids are torch indices. Only out-of-range requests can be physical GPU ids.
+            parts = [str(visible.index(x)) if x.isdigit() else x for x in parts]
+    if "-1" in parts:
         from ultralytics.utils.autodevice import GPUInfo
 
-        # Replace each -1 with an idle GPU or remove it; GPUInfo searches physical NVML ids among externally visible
-        # GPUs only, translated back to torch indices under a CUDA_VISIBLE_DEVICES restriction
-        parts = device.split(",")
+        # NVML returns physical ids, which must be mapped back to torch indices.
         candidates = [int(x) for x in visible if x.isdigit()] if visible else None
         selected = GPUInfo().select_idle_gpu(count=parts.count("-1"), min_memory_fraction=0.2, indices=candidates)
-        selected = [visible.index(str(x)) for x in selected] if visible else selected
-        for i in range(len(parts)):
-            if parts[i] == "-1":
-                parts[i] = str(selected.pop(0)) if selected else ""
-        device = ",".join(p for p in parts if p)
-    return device
+        idle = (str(visible.index(str(x)) if visible else x) for x in selected)
+        parts = [next(idle, "") if x == "-1" else x for x in parts]
+    return ",".join(filter(None, parts))
 
 
 def select_device(device="", newline=False, verbose=True):
     """Select the appropriate PyTorch device based on the provided arguments.
 
-    The function takes a string specifying the device or a torch.device object and returns a torch.device object
+    The function takes a device request (see `parse_device`) or a torch.device object and returns a torch.device object
     representing the selected device. The function also validates the number of available devices and raises an
     exception if the requested device(s) are not available.
 
     Args:
-        device (str | torch.device, optional): Device string or torch.device object. Options include 'cpu', 'cuda', '0',
-            '0,1,2,3', 'mps', 'npu:0', 'npu:0,1', 'xpu:0', 'xpu:0,1', or '-1' for auto-select. Defaults to auto-selecting
-            the first available GPU, or CPU if no GPU is available.
+        device (str | int | list | tuple | torch.device, optional): Device request or torch.device object. Options
+            include 'cpu', 'cuda', '0', '0,1,2,3', 'mps', 'npu:0', 'npu:0,1', 'xpu:0', 'xpu:0,1', or '-1' to auto-select
+            an idle GPU. Defaults to the current CUDA device, or CPU if no GPU is available.
         newline (bool, optional): If True, adds a newline at the end of the log string.
         verbose (bool, optional): If True, logs the device information.
 
     Returns:
-        (torch.device): Selected device.
+        (torch.device | str): Selected device. For multi-GPU requests this is the first GPU. 'tpu' and 'vulkan' device
+            strings and other non-cpu/cuda/npu/xpu torch.device inputs are returned unchanged.
+
+    Raises:
+        ValueError: If the requested CUDA, NPU, or XPU device(s) are invalid or unavailable.
 
     Examples:
         >>> select_device("cuda:0")
@@ -264,98 +270,93 @@ def select_device(device="", newline=False, verbose=True):
         the current device untouched.
     """
     if isinstance(device, torch.device):
-        if device.type not in {"cuda", "npu", "xpu"}:
-            return device  # other torch.device inputs pass through; accelerator inputs canonicalize and validate below
-    elif str(device).startswith(("tpu", "intel", "vulkan")):
+        if device.type not in {"cpu", "cuda", "npu", "xpu"}:
+            return device  # other torch.device inputs pass through; cpu and accelerator inputs canonicalize below
+    elif str(device).startswith(("tpu", "vulkan")):
         return device
 
-    s = f"Ultralytics {__version__} 🚀 Python-{PYTHON_VERSION} torch-{TORCH_VERSION} "
     device = parse_device(device)
+    s = f"Ultralytics {__version__} 🚀 Python-{PYTHON_VERSION} torch-{TORCH_VERSION} "
+    mps = device in {"mps", "mps:0"}
+    if device == "cpu" or mps or (not device and not torch.cuda.is_available()):
+        device_type = "mps" if mps and TORCH_2_0 and torch.backends.mps.is_available() else "cpu"
+        # Reset OMP_NUM_THREADS for CPU training. torch<1.9 returns wrong batch-1 outputs at 8+ threads.
+        n = cpu_threads(NUM_THREADS if MACOS else None)  # macOS gets slower with a thread on every core
+        torch.set_num_threads(n if TORCH_1_9 else min(n, 7))
+        if device_type == "cpu" and MACOS and ARM64 and TORCH_2_3:
+            torch.backends.nnpack.set_flags(False)  # NNPACK conv2d at batch>=16 is 6x slower on Apple silicon
+        # By default glibc returns freed activations to the system after each image and page-faults them in again
+        mallopt = getattr(ctypes.CDLL(None), "mallopt", None) if LINUX else None
+        if mallopt and mallopt(-3, 2**25):  # M_MMAP_THRESHOLD, the highest value all glibc versions accept
+            mallopt(-1, 2**29)  # M_TRIM_THRESHOLD
+        if verbose:
+            LOGGER.info(f"{s}{device_type.upper()} ({get_cpu_info()})" + ("\n" if newline else ""))
+        return torch.device(device_type)
 
     if device.startswith(("npu", "xpu")):
-        device_type = device.split(":", 1)[0]
-        if device_type == "npu":
-            try:
-                import torch_npu  # noqa
-            except ImportError:
-                raise ValueError(
-                    f"Invalid NPU 'device={device}'. Install 'torch_npu' at https://github.com/Ascend/pytorch"
-                )
-        if not hasattr(torch, device_type):
-            raise ValueError(f"Invalid {device_type.upper()} 'device={device}' requested. Backend is not available.")
-        backend = get_torch_device_backend(device_type)
-        if not backend.is_available():
-            raise ValueError(f"Invalid {device_type.upper()} 'device={device}' requested. Backend is not available.")
+        device_type, _, ids = device.partition(":")
+    else:
+        device_type, ids = "cuda", device
+    if device_type == "npu":
+        try:
+            import torch_npu  # noqa
+        except ImportError:
+            raise ValueError(f"Invalid NPU 'device={device}'. Install 'torch_npu' at https://github.com/Ascend/pytorch")
 
-        requested = ["0"] if device == device_type else device[4:].split(",")
+    backend = get_torch_device_backend(device_type) if hasattr(torch, device_type) else None
+    if device:
+        available = backend is not None and backend.is_available()
+        if not available and device_type != "cuda":
+            raise ValueError(f"Invalid {device_type.upper()} 'device={device}' requested. Backend is not available.")
+        requested = (ids or "0").split(",")
         indices = [int(x) for x in requested if x.isdigit()]
-        if not indices or len(indices) != len(requested) or len(indices) != len(set(indices)):
+        valid = len(indices) == len(requested)
+        if device_type != "cuda" and (not valid or len(indices) != len(set(indices))):
             raise ValueError(
                 f"Invalid {device_type.upper()} 'device={device}' format. "
                 f"Use '{device_type}', '{device_type}:0', or '{device_type}:0,1'."
             )
         n = backend.device_count()
-        if any(idx >= n for idx in indices):
-            raise ValueError(
-                f"Invalid {device_type.upper()} 'device={device}' requested. Only {n} device(s) available."
-            )
-
-        if len(indices) == 1:
-            backend.set_device(indices[0])  # multi-device DDP ranks each pin their device in trainer._setup_ddp()
-        if verbose:
-            space = " " * len(s)
-            for i, idx in enumerate(indices):
-                s += f"{'' if i == 0 else space}{device_type.upper()}:{idx} ({backend.get_device_name(idx)})\n"
-            LOGGER.info(s if newline else s.rstrip())
-        return torch.device(device_type, indices[0])
-
-    cpu = device == "cpu"
-    mps = device in {"mps", "mps:0"}  # Apple Metal Performance Shaders (MPS)
-    if not cpu and not mps and device:  # non-cpu device requested
-        valid = all(x.isdigit() and int(x) < torch.cuda.device_count() for x in device.split(","))
-        if not (torch.cuda.is_available() and valid):
+        if not available or not valid or max(indices) >= n:
+            if device_type != "cuda":
+                raise ValueError(
+                    f"Invalid {device_type.upper()} 'device={device}' requested. Only {n} device(s) available."
+                )
             LOGGER.info(s)
-            install = (
-                "See https://pytorch.org/get-started/locally/ for up-to-date torch install instructions if no "
-                "CUDA devices are seen by torch.\n"
-                if torch.cuda.device_count() == 0
-                else ""
-            )
+            install = ""
+            if not n:
+                install = (
+                    "Enable a GPU with 'Runtime > Change runtime type > T4 GPU' in Colab or 'Settings > Accelerator' in "
+                    "Kaggle, then rerun your notebook.\n"
+                    if IS_JUPYTER
+                    else "See https://pytorch.org/get-started/locally/ for up-to-date torch install instructions if no "
+                    "CUDA devices are seen by torch.\n"
+                )
             raise ValueError(
                 f"Invalid CUDA 'device={device}' requested."
                 f" Use 'device=cpu' or pass valid CUDA device(s) if available,"
                 f" i.e. 'device=0' or 'device=0,1,2,3' for Multi-GPU.\n"
-                f"\ntorch.cuda.is_available(): {torch.cuda.is_available()}"
-                f"\ntorch.cuda.device_count(): {torch.cuda.device_count()}"
+                f"\ntorch.cuda.is_available(): {available}"
+                f"\ntorch.cuda.device_count(): {n}"
                 f"\nos.environ['CUDA_VISIBLE_DEVICES']: {os.environ.get('CUDA_VISIBLE_DEVICES')}\n"
                 f"{install}"
             )
+        if len(indices) == 1:  # DDP ranks pin their own devices in trainer._setup_ddp()
+            backend.set_device(indices[0])
+    else:
+        indices = [backend.current_device()]  # never move the default CUDA device
 
-    if not cpu and not mps and torch.cuda.is_available():  # prefer GPU if available
-        devices = device.split(",") if device else [str(torch.cuda.current_device())]  # '' -> current default device
-        space = " " * len(s)
-        for i, d in enumerate(devices):
-            s += f"{'' if i == 0 else space}CUDA:{d} ({get_gpu_info(int(d))})\n"
-        arg = f"cuda:{devices[0]}"
-        if device and len(devices) == 1:  # explicit single-GPU request only: '' never moves the current device, and
-            torch.cuda.set_device(int(devices[0]))  # multi-GPU DDP ranks each pin their own device in _setup_ddp()
-    elif mps and TORCH_2_0 and torch.backends.mps.is_available():
-        # Prefer MPS if available
-        s += f"MPS ({get_cpu_info()})\n"
-        arg = "mps"
-    else:  # revert to CPU
-        s += f"CPU ({get_cpu_info()})\n"
-        arg = "cpu"
-
-    if arg in {"cpu", "mps"}:
-        torch.set_num_threads(NUM_THREADS)  # reset OMP_NUM_THREADS for cpu training
     if verbose:
+        info = get_gpu_info if device_type == "cuda" else backend.get_device_name
+        space = " " * len(s)
+        for i, idx in enumerate(indices):
+            s += f"{'' if i == 0 else space}{device_type.upper()}:{idx} ({info(idx)})\n"
         LOGGER.info(s if newline else s.rstrip())
-    return torch.device(arg)
+    return torch.device(device_type, indices[0])
 
 
 def time_sync(device: torch.device | None = None):
-    """Return PyTorch-accurate time."""
+    """Return PyTorch-accurate time, synchronizing the accelerator first unless the device is CPU or MPS."""
     if device is None or device.type not in {"cpu", "mps"}:
         accelerator = get_torch_device_backend(device or "cuda")
         if accelerator.is_available() and hasattr(accelerator, "synchronize"):
@@ -412,113 +413,58 @@ def fuse_deconv_and_bn(deconv, bn):
     return deconv.requires_grad_(False)
 
 
-# ModelOpt's torch plugins import huggingface_hub unconditionally but declare it only under its heavy [hf] extra,
-# so a bare install cannot import modelopt.torch at all
-MODELOPT_REQUIREMENTS = ["nvidia-modelopt>=0.44", "huggingface_hub"]
+def prepare_qat(model: nn.Module, dataloader, preprocess, batches: int = 8, exclude: tuple[str, ...] = ()) -> None:
+    """Prepare a model in place for INT8 quantization-aware training (QAT) or TensorRT 11 export.
 
-
-def prepare_qat(model: nn.Module, dataloader, preprocess, batches: int = 8) -> nn.Module:
-    """Insert INT8 fake-quantization into a model for quantization-aware training (QAT).
-
-    Swaps Conv and Linear layers for ModelOpt equivalents that fake-quantize their input and weight, so training learns
-    weights that survive INT8 export and `torch.onnx.export` emits those ranges as Q/DQ nodes. Activation and weight
-    ranges are calibrated once from `batches` batches and then held fixed (ModelOpt's INT8 config keeps `amax` as a
-    buffer, not a learnable parameter), so training adapts the weights to them.
-
-    BatchNorm is deliberately left unfused: the calibrated weight ranges describe unfused weights, so export skips
-    `fuse()` and leaves BN folding to the deployment backend. The output head is left in float to limit INT8 accuracy
-    loss.
+    Measures the input range of each convolution on a few batches and makes it round its input and weight to INT8, so
+    that training adapts the weights to the rounding and export writes it as Q/DQ nodes. The input ranges then stay
+    fixed. They cover 99.995% of the values, since a range stretched to the largest peak leaves fewer INT8 levels for
+    all others. The head's output layers, those outside its `Conv` blocks, stay in float to limit INT8 accuracy loss.
 
     Args:
         model (nn.Module): Model to prepare, modified in place.
-        dataloader (Iterable): Loader yielding Ultralytics batches for the initial range calibration.
+        dataloader (Iterable): Loader yielding Ultralytics batches for the range calibration.
         preprocess (Callable): Task trainer preprocessing applied to each calibration batch.
         batches (int): Number of calibration batches.
-
-    Returns:
-        (nn.Module): The prepared model, carrying fake-quantization modules.
+        exclude (tuple[str, ...]): Parts of the names of more layers to keep in float.
     """
-    with torch_distributed_zero_first(LOCAL_RANK):
-        check_requirements(MODELOPT_REQUIREMENTS)
-        import modelopt.torch.quantization as mtq
+    assert TORCH_1_13, f"QAT requires torch>=1.13.0 but torch=={TORCH_VERSION} is installed"
+    from ultralytics.nn.modules.conv import QuantConv2d
 
-    def forward_loop(m):
-        """Calibrate through the task batch path, with BatchNorm statistics frozen."""
-        training = m.training
-        m.eval()
-        with torch.no_grad():
-            for batch, _ in zip(dataloader, range(batches)):
-                m(preprocess(batch))
-        m.train(training)
+    model = getattr(model, "student_model", model)  # a resumed distillation run comes with its teacher
+    ranges = {}
 
-    LOGGER.info(f"Preparing INT8 quantization-aware training from {batches} calibration batches...")
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, forward_loop)
-    # Keep the output head in float to limit INT8 accuracy loss.
-    mtq.disable_quantizer(model, f"*model.{len(model.model) - 1}.*")
-    return model
+    def observe(m, args):
+        """Record the 99.995th percentile of a layer's input, from at most 1M values."""
+        x = args[0].abs().flatten()
+        ranges.setdefault(m, []).append(x[:: x.numel() // 2**20 + 1].float().quantile(0.99995))
+
+    LOGGER.info(f"Calibrating INT8 input ranges on up to {batches} batches...")
+    head = f"model.{len(model.model) - 1}."
+    hooks = [
+        m.register_forward_pre_hook(observe)
+        for n, m in model.named_modules()
+        if type(m) is nn.Conv2d
+        and (not n.startswith(head) or (n.endswith(".conv") and ".dfl." not in n))
+        and not any(x in n for x in exclude)
+    ]
+    training = model.training
+    model.eval()  # freeze BatchNorm statistics
+    with torch.no_grad():
+        for batch, _ in zip(dataloader, range(batches)):
+            model(preprocess(batch))
+    for h in hooks:
+        h.remove()
+    for m, values in ranges.items():
+        m.register_buffer("amax", torch.stack(values).mean().clamp(min=1e-6), persistent=False)  # kept on resume
+        m.__class__ = QuantConv2d
+    model.criterion = None  # built above, before the trainer sets the class weights
+    model.train(training)
 
 
 def is_qat(model: nn.Module) -> bool:
-    """Return True if the model carries fake-quantization modules inserted by `prepare_qat`.
-
-    Matched by class name so that non-QAT models, i.e. every ordinary export, never import ModelOpt.
-    """
-    model = model.model if isinstance(getattr(model, "model", None), nn.Module) else model
-    return any(type(m).__name__ == "TensorQuantizer" for m in model.modules())
-
-
-def qat_state(model: nn.Module) -> dict[str, Any] | None:
-    """Return the state that reproduces a model's fake-quantization, or None if it carries none.
-
-    Ultralytics checkpoints are pickled modules, but ModelOpt builds its quantized layers as classes created at runtime,
-    which pickle cannot look up on load. The quantization therefore travels beside the module as data. The checkpoint
-    writers read it here and `restore_qat` reconstructs it at load and resume.
-
-    Args:
-        model (nn.Module): Model to read, left untouched.
-
-    Returns:
-        (dict | None): ModelOpt conversion state and the calibrated quantizer ranges, or None for a plain model.
-    """
-    model = getattr(model, "student_model", model)  # distillation checkpoints quantize only the student
-    if not is_qat(model):
-        return None
-    import modelopt.torch.opt as mto
-
-    return {
-        "modelopt": mto.modelopt_state(model),
-        "ranges": {k: v for k, v in model.state_dict().items() if "quantizer" in k},
-    }
-
-
-def strip_qat(model: nn.Module) -> None:
-    """Revert a model's fake-quantization in place, leaving the plain layers it wraps.
-
-    Checkpoint writers call this on the copy they are about to pickle, after `qat_state` has read the quantization out
-    of it, since the runtime-generated layer classes cannot be pickled.
-    """
-    model = getattr(model, "student_model", model)  # distillation checkpoints quantize only the student
-    if not is_qat(model):
-        return
-    from modelopt.torch.opt.conversion import ModeloptStateManager
-    from modelopt.torch.opt.dynamic import DynamicModule
-
-    for m in model.modules():
-        if isinstance(m, DynamicModule):
-            m.export()  # revert the runtime class to the plain layer it wraps
-            m.__dict__.pop("_parallel_state", None)  # runtime process groups do not belong in a checkpoint
-    ModeloptStateManager.remove_state(model)  # a reverted copy must not claim to be converted
-
-
-def restore_qat(model: nn.Module, state: dict[str, Any]) -> None:
-    """Re-apply the fake-quantization captured by `qat_state` to a model, in place."""
-    model = getattr(model, "student_model", model)  # distillation checkpoints quantize only the student
-    check_requirements(MODELOPT_REQUIREMENTS)
-    import modelopt.torch.opt as mto
-
-    mto.restore_from_modelopt_state(model, state["modelopt"])
-    model.to(next(model.parameters()).device)
-    model.load_state_dict(state["ranges"], strict=False)
+    """Return True if the model rounds its convolutions to INT8, as prepared by `prepare_qat`."""
+    return any(type(m).__name__ == "QuantConv2d" for m in model.modules())
 
 
 def model_info(model, detailed=False, verbose=True, imgsz=640):
@@ -528,10 +474,10 @@ def model_info(model, detailed=False, verbose=True, imgsz=640):
         model (nn.Module): Model to analyze.
         detailed (bool, optional): Whether to print detailed layer information.
         verbose (bool, optional): Whether to print model information.
-        imgsz (int | list, optional): Input image size.
+        imgsz (int | list | tuple, optional): Input image size, an int or an (h, w) pair.
 
     Returns:
-        (tuple): Tuple containing:
+        (tuple | None): Tuple containing the following, or None if `verbose` is False:
             - n_l (int): Number of layers.
             - n_p (int): Number of parameters.
             - n_g (int): Number of gradients.
@@ -609,58 +555,46 @@ def model_info_for_loggers(trainer):
     return results
 
 
-def _attention_ops(m, x, y):
-    """Count the query-key and attention-value matmuls of an attention block for THOP.
+def _profile_flops(model, x, stride=None, min_cells=1):
+    """Profile an exact input, or an image size when stride is supplied."""
+    try:
+        import thop
+    except ImportError:
+        return get_num_params(model), 0.0  # conda support without ultralytics-thop
 
-    Both run functionally on reshaped tensors, so no child-module hook observes them and the block would otherwise be
-    charged only for its qkv/proj/pe convolutions. Each output element of the two products costs one multiply-add over
-    the contracted axis, giving `tokens**2 * (key_dim + head_dim)` per head.
-    """
-    b, _, h, w = x[0].shape
-    area = getattr(m, "area", 1)  # area attention attends within that many independent groups, AAttn only
-    tokens = h * w // area
-    key_dim = getattr(m, "key_dim", m.head_dim)  # Attention narrows q and k by attn_ratio, AAttn does not
-    m.total_ops += b * area * m.num_heads * tokens * tokens * (key_dim + m.head_dim)
+    if stride is not None:
+        p = next(model.parameters())
+        x = p.new_empty(1, p.shape[1], *x)
+    macs, params = thop.profile(model, inputs=[x], stride=stride, min_cells=min_cells, verbose=False)
+    return int(params), macs / 1e9 * 2  # two FLOPs per MAC
 
 
 def get_flops(model, imgsz=640):
     """Calculate FLOPs (floating point operations) for a model in GFLOPs.
 
-    Uses THOP's stride-aware image profiling for efficiency and accurate size-independent operations. Returns 0.0 if
+    Uses THOP's stride-aware image profiling, which extrapolates exactly from small stride-aligned proxy images, with
+    the proxies widened past the anchor count at which an RT-DETR decoder's query selection saturates. Returns 0.0 if
     thop is unavailable or profiling fails.
 
     Args:
         model (nn.Module): The model to calculate FLOPs for.
-        imgsz (int | list, optional): Input image size.
+        imgsz (int | list | tuple, optional): Input image size, an int or an (h, w) pair.
 
     Returns:
         (float): The model's GFLOPs (billions of floating point operations).
     """
     try:
-        import thop
-    except ImportError:
-        thop = None  # conda support without 'ultralytics-thop' installed
-
-    if not thop:
-        return 0.0  # if not installed return 0.0 GFLOPs
-
-    try:
-        from ultralytics.nn.modules.block import AAttn, Attention  # imported here: block.py imports this module
-        from ultralytics.nn.modules.head import RTDETRDecoder
+        from ultralytics.nn.modules.head import RTDETRDecoder  # imported here: head.py imports this module
 
         model = unwrap_model(model)
-        p = next(model.parameters())
-        if not isinstance(imgsz, list):
+        if not isinstance(imgsz, (list, tuple)):
             imgsz = [imgsz, imgsz]  # expand if int/float
-        attn = tuple(m for m in model.modules() if isinstance(m, (Attention, AAttn)))
-        rtdetr = any(isinstance(m, RTDETRDecoder) for m in model.modules())
-        # Attention costs are quadratic in image area, so disable THOP's affine proxy.
-        stride = None if attn else max(int(model.stride.max()), 32) if hasattr(model, "stride") else 32
-        im = torch.empty((1, p.shape[1], *imgsz), device=p.device, dtype=p.dtype)  # input image in BCHW format
-        custom_ops = {Attention: _attention_ops, AAttn: _attention_ops} if attn else None
-        if rtdetr:  # RT-DETR cannot run the stride-sized proxy input
-            return thop.profile(model, inputs=[im], custom_ops=custom_ops, verbose=False)[0] / 1e9 * 2
-        return thop.profile(model, inputs=[im], stride=stride, custom_ops=custom_ops, verbose=False)[0] / 1e9 * 2
+        stride = max(int(model.stride.max()), 32) if hasattr(model, "stride") else 32
+        # an RT-DETR decoder selects num_queries anchors, and a stride cell holds (4**nl - 1) / 3 anchors over nl levels
+        min_cells = max(
+            (-(-m.num_queries * 3 // (4**m.nl - 1)) for m in model.modules() if isinstance(m, RTDETRDecoder)), default=1
+        )
+        return _profile_flops(model, imgsz, stride=stride, min_cells=min_cells)[1]
     except Exception:
         return 0.0
 
@@ -674,17 +608,15 @@ def initialize_weights(model):
         elif t is nn.BatchNorm2d:
             m.eps = 1e-3
             m.momentum = 0.03
-        elif t in {nn.Hardswish, nn.LeakyReLU, nn.ReLU, nn.ReLU6, nn.SiLU}:
-            m.inplace = True
 
 
 def scale_img(img, ratio=1.0, same_shape=False, gs=32):
     """Scale and pad an image tensor, optionally maintaining aspect ratio and padding to gs multiple.
 
     Args:
-        img (torch.Tensor): Input image tensor.
+        img (torch.Tensor): Input image tensor with shape (B, C, H, W).
         ratio (float, optional): Scaling ratio.
-        same_shape (bool, optional): Whether to maintain the same shape.
+        same_shape (bool, optional): Whether to pad or crop back to the original shape instead of a gs multiple.
         gs (int, optional): Grid size for padding.
 
     Returns:
@@ -703,6 +635,8 @@ def scale_img(img, ratio=1.0, same_shape=False, gs=32):
 def copy_attr(a, b, include=(), exclude=()):
     """Copy attributes from object 'b' to object 'a', with options to include/exclude certain attributes.
 
+    Private attributes (names starting with '_') are never copied.
+
     Args:
         a (Any): Destination object to copy attributes to.
         b (Any): Source object to copy attributes from.
@@ -716,18 +650,17 @@ def copy_attr(a, b, include=(), exclude=()):
             setattr(a, k, v)
 
 
-def intersect_dicts(da, db, exclude=()):
-    """Return a dictionary of intersecting keys with matching shapes, excluding 'exclude' keys, using da values.
+def intersect_dicts(da, db):
+    """Return da values for keys in both dictionaries whose shapes match apart from size-1 dimensions, shaped as in db.
 
     Args:
         da (dict): First dictionary.
         db (dict): Second dictionary.
-        exclude (tuple, optional): Keys to exclude.
 
     Returns:
         (dict): Dictionary of intersecting keys with matching shapes.
     """
-    return {k: v for k, v in da.items() if k in db and all(x not in k for x in exclude) and v.shape == db[k].shape}
+    return {k: v.reshape_as(db[k]) for k, v in da.items() if k in db and v.squeeze().shape == db[k].squeeze().shape}
 
 
 def is_parallel(model):
@@ -790,6 +723,8 @@ def init_seeds(seed=0, deterministic=False):
         if TORCH_2_0:
             torch.use_deterministic_algorithms(True, warn_only=True)  # warn if deterministic is not possible
             torch.backends.cudnn.deterministic = True
+            if TORCH_2_2:  # skip deterministic mode's NaN fill of every new tensor, one fill kernel per allocation
+                torch.utils.deterministic.fill_uninitialized_memory = False
             os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
             os.environ["PYTHONHASHSEED"] = str(seed)
         else:
@@ -802,8 +737,33 @@ def unset_deterministic():
     """Unset all the configurations applied for deterministic training."""
     torch.use_deterministic_algorithms(False)
     torch.backends.cudnn.deterministic = False
+    if TORCH_2_2:
+        torch.utils.deterministic.fill_uninitialized_memory = True
     os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
     os.environ.pop("PYTHONHASHSEED", None)
+
+
+def interpolate_bilinear(x, size=None, scale_factor=None, align_corners=False):
+    """Bilinearly resize a 4D tensor, as matmuls where deterministic mode makes torch decompose the native kernel.
+
+    Args:
+        x (torch.Tensor): Input tensor of shape (B, C, H, W).
+        size (tuple[int, int], optional): Output (H, W).
+        scale_factor (float, optional): Spatial multiplier, used when size is None.
+        align_corners (bool): Align the corner pixels of input and output.
+
+    Returns:
+        (torch.Tensor): Resized tensor.
+    """
+    decomposed = TORCH_2_9 or (TORCH_2_1 and x.device.type == "cuda") or (TORCH_2_5 and x.device.type == "xpu")
+    if x.device.type == "cpu" or not decomposed or not torch.are_deterministic_algorithms_enabled():
+        return F.interpolate(x, size, scale_factor, "bilinear", align_corners)
+    with autocast(False, x.device.type):  # keep the input dtype, as the native kernel does
+        h, w = (  # per-axis weights from the native 1D linear kernel, which deterministic mode keeps native
+            F.interpolate(torch.eye(n, device=x.device, dtype=x.dtype)[None], s, scale_factor, "linear", align_corners)
+            for n, s in zip(x.shape[-2:], size or (None, None))
+        )
+        return h[0].T @ x @ w[0]
 
 
 class ModelEMA:
@@ -843,6 +803,7 @@ class ModelEMA:
         for p in self.ema.parameters():
             p.requires_grad_(False)
         self.enabled = True
+        self._pairs = None  # (ema tensors, model tensors) with floating dtype, built on the first update
 
     def update(self, model):
         """Update EMA parameters.
@@ -854,12 +815,15 @@ class ModelEMA:
             self.updates += 1
             d = self.decay(self.updates)
 
-            msd = unwrap_model(model).state_dict()  # model state_dict
-            ema_v, model_v = [], []
-            for k, v in self.ema.state_dict().items():
-                if v.dtype.is_floating_point:  # true for FP16 and FP32
-                    ema_v.append(v)
-                    model_v.append(msd[k])
+            if self._pairs is None:  # the tensors are updated in place, so the lists are built once
+                msd = unwrap_model(model).state_dict()  # model state_dict
+                ema_v, model_v = [], []
+                for k, v in self.ema.state_dict().items():
+                    if v.dtype.is_floating_point:  # true for FP16 and FP32
+                        ema_v.append(v)
+                        model_v.append(msd[k])
+                self._pairs = ema_v, model_v
+            ema_v, model_v = self._pairs
             if (
                 ema_v and TORCH_2_0 and ema_v[0].device.type != "npu" and (TORCH_2_4 or ema_v[0].device.type != "mps")
             ):  # one kernel launch per op
@@ -890,7 +854,7 @@ def strip_optimizer(f: str | Path = "best.pt", s: str = "", updates: dict[str, A
         updates (dict, optional): A dictionary of updates to overlay onto the checkpoint before saving.
 
     Returns:
-        (dict): The combined checkpoint dictionary.
+        (dict): The combined checkpoint dictionary, or an empty dict if 'f' is not a valid Ultralytics checkpoint.
 
     Examples:
         >>> from pathlib import Path
@@ -934,7 +898,7 @@ def strip_optimizer(f: str | Path = "best.pt", s: str = "", updates: dict[str, A
 
     # Update other keys
     args = {**DEFAULT_CFG_DICT, **x.get("train_args", {})}  # combine args
-    for k in "optimizer", "best_fitness", "ema", "updates", "scaler":  # keys
+    for k in "optimizer", "best_fitness", "stopper", "ema", "updates", "scaler":  # keys
         x[k] = None
     x["epoch"] = -1
     x["train_args"] = {k: v for k, v in args.items() if k in DEFAULT_CFG_KEYS}  # strip non-default keys
@@ -951,6 +915,9 @@ def strip_optimizer(f: str | Path = "best.pt", s: str = "", updates: dict[str, A
 def convert_optimizer_state_dict_to_fp16(state_dict):
     """Convert the state_dict of a given optimizer to FP16, focusing on the 'state' key for tensor conversions.
 
+    FP32 tensors are converted in place, except 'step', 'exp_avg', 'exp_avg_sq', and 'square_avg', which are kept in
+    FP32.
+
     Args:
         state_dict (dict): Optimizer state dictionary.
 
@@ -959,7 +926,11 @@ def convert_optimizer_state_dict_to_fp16(state_dict):
     """
     for state in state_dict["state"].values():
         for k, v in state.items():
-            if k not in {"step", "exp_avg_sq"} and isinstance(v, torch.Tensor) and v.dtype is torch.float32:
+            if (
+                k not in {"step", "exp_avg", "exp_avg_sq", "square_avg"}
+                and isinstance(v, torch.Tensor)
+                and v.dtype is torch.float32
+            ):
                 state[k] = v.half()
 
     return state_dict
@@ -973,10 +944,11 @@ def cuda_memory_usage(device=None):
     then records the reserved memory on the specified device.
 
     Args:
-        device (torch.device, optional): The accelerator device to query memory usage for.
+        device (torch.device, optional): The accelerator device to query memory usage for. CPU and MPS devices are not
+            measured.
 
     Yields:
-        (dict): A dictionary with a key 'memory' initialized to 0, updated with reserved memory.
+        (dict): A dictionary with a key 'memory' initialized to 0, updated with reserved memory in bytes.
     """
     info = {"memory": 0}
     if device is not None and device.type in {"cpu", "mps"}:
@@ -993,18 +965,22 @@ def cuda_memory_usage(device=None):
         yield info
 
 
-def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
+def profile_ops(input, ops, n=10, device=None, max_num_obj=0, max_memory=None):
     """Ultralytics speed, memory and FLOPs profiler.
 
     Args:
         input (torch.Tensor | list): Input tensor(s) to profile.
-        ops (nn.Module | list): Model or list of operations to profile.
+        ops (nn.Module | Callable | list): Model, callable, or list of operations to profile.
         n (int, optional): Number of iterations to average.
         device (str | torch.device, optional): Device to profile on.
-        max_num_obj (int, optional): Maximum number of objects for simulation.
+        max_num_obj (int, optional): Maximum number of objects per image used to simulate training-loss memory for
+            AutoBatch. Requires `ops` to have `stride` and `names` attributes. 0 disables the simulation.
+        max_memory (float, optional): Skip the remaining inputs, for every op, once a result uses more than this many
+            GiB. Assumes inputs ascend in size, so later ones need more.
 
     Returns:
-        (list): Profile results for each operation.
+        (list): Profile results for each input and operation pair, each either a list of [parameters, GFLOPs, memory
+            (GiB), forward time (ms), backward time (ms), input shape, output shape] or None if profiling failed.
 
     Examples:
         >>> from ultralytics.utils.torch_utils import profile_ops
@@ -1013,16 +989,10 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
         >>> m2 = nn.SiLU()
         >>> profile_ops(input, [m1, m2], n=100)  # profile over 100 iterations
     """
-    try:
-        import thop
-    except ImportError:
-        thop = None  # conda support without 'ultralytics-thop' installed
-
     results = []
-    if not isinstance(device, torch.device):
-        device = select_device(device)
+    device = select_device(device, verbose=False)
     LOGGER.info(
-        f"{'Params':>12s}{'GFLOPs':>12s}{'GPU_mem (GB)':>14s}{'forward (ms)':>14s}{'backward (ms)':>14s}"
+        f"{'Params':>12s}{'GFLOPs':>12s}{'GPU_mem (GiB)':>14s}{'forward (ms)':>14s}{'backward (ms)':>14s}"
         f"{'input':>24s}{'output':>24s}"
     )
     gc.collect()  # attempt to free unused memory
@@ -1030,6 +1000,8 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
     if accelerator is not None:
         accelerator.empty_cache()
     for x in input if isinstance(input, list) else [input]:
+        if max_memory is not None and any(r and r[2] > max_memory for r in results):
+            break  # inputs ascend in size, so the rest need more
         x = x.to(device)
         x.requires_grad = True
         for m in ops if isinstance(ops, list) else [ops]:
@@ -1037,40 +1009,29 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
             m = m.half() if hasattr(m, "half") and isinstance(x, torch.Tensor) and x.dtype is torch.float16 else m
             tf, tb, t = 0, 0, [0, 0, 0]  # dt forward, backward
             try:
-                flops = thop.profile(m, inputs=[x], verbose=False)[0] / 1e9 * 2 if thop else 0  # GFLOPs
-            except Exception:
-                flops = 0
-
-            try:
                 mem = 0
                 for _ in range(n):
                     with cuda_memory_usage(device) as cuda_info:
                         t[0] = time_sync(device)
                         y = m(x)
                         t[1] = time_sync(device)
-                        try:
-                            (sum(yi.sum() for yi in y) if isinstance(y, list) else y).sum().backward()
-                            t[2] = time_sync(device)
-                        except Exception:  # no backward method
-                            # print(e)  # for debug
-                            t[2] = float("nan")
-                    mem += cuda_info["memory"] / 1e9  # (GB)
+                        sum(yi.sum() for yi in tree_flatten(y)[0] if isinstance(yi, torch.Tensor)).backward()
+                        t[2] = time_sync(device)
+                    mem = cuda_info["memory"] / 2**30  # (GiB)
                     tf += (t[1] - t[0]) * 1000 / n  # ms per op forward
                     tb += (t[2] - t[1]) * 1000 / n  # ms per op backward
-                    if max_num_obj:  # simulate training with predictions per image grid (for AutoBatch)
-                        with cuda_memory_usage(device) as cuda_info:
-                            anchors = int(sum((x.shape[-1] / s) * (x.shape[-2] / s) for s in m.stride.tolist()))
-                            # Conservative detect-loss envelope: ~6 fp32-equivalents each for TaskAlignedAssigner
-                            # metric/top-k state and the cls path (pred/target + two op temps of unreduced BCE:
-                            # ~4 in pure fp32, ~6 under AMP where autocast upcasts both BCE inputs to fp32 copies)
-                            sim = (
-                                torch.randn(x.shape[0], 6 * max_num_obj, anchors, device=device, dtype=torch.float32),
-                                torch.randn(x.shape[0], anchors, 6 * len(m.names), device=device, dtype=torch.float32),
-                            )
-                        del sim
-                        mem += cuda_info["memory"] / 1e9  # (GB)
+                    if max_num_obj and accelerator is not None:  # simulate training loss memory (for AutoBatch)
+                        anchors = int(sum((x.shape[-1] / s) * (x.shape[-2] / s) for s in m.stride.tolist()))
+                        # Conservative detect-loss envelope: ~6 fp32-equivalents each for TaskAlignedAssigner
+                        # metric/top-k state and the cls path (pred/target + two op temps of unreduced BCE:
+                        # ~4 in pure fp32, ~6 under AMP where autocast upcasts both BCE inputs to fp32 copies)
+                        # cls path doubled: training-time validation runs the loss at up to 2x batch
+                        mem += x.shape[0] * anchors * 6 * (max_num_obj + 2 * len(m.names)) * 4 / 2**30  # (GiB)
+                try:
+                    p, flops = _profile_flops(m, x) if isinstance(m, nn.Module) else (0, 0.0)
+                except Exception:
+                    p, flops = get_num_params(m), 0.0
                 s_in, s_out = (tuple(x.shape) if isinstance(x, torch.Tensor) else "list" for x in (x, y))  # shapes
-                p = sum(x.numel() for x in m.parameters()) if isinstance(m, nn.Module) else 0  # parameters
                 LOGGER.info(f"{p:12}{flops:12.4g}{mem:>14.3f}{tf:14.4g}{tb:14.4g}{s_in!s:>24s}{s_out!s:>24s}")
                 results.append([p, flops, mem, tf, tb, s_in, s_out])
             except Exception as e:
@@ -1097,7 +1058,8 @@ class EarlyStopping:
         """Initialize early stopping object.
 
         Args:
-            patience (int, optional): Number of epochs to wait after fitness stops improving before stopping.
+            patience (int, optional): Number of epochs to wait after fitness stops improving before stopping. 0 or None
+                disables early stopping. The trainer always passes the cfg `patience` value (100 by default).
         """
         self.best_fitness = 0.0  # i.e. mAP
         self.best_epoch = 0
@@ -1161,35 +1123,42 @@ def attempt_compile(
         (torch.nn.Module): Compiled model if compilation succeeds, otherwise the original unmodified model.
 
     Examples:
+        >>> import torch
+        >>> from ultralytics.utils.torch_utils import attempt_compile
         >>> device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        >>> model = torch.nn.Conv2d(3, 16, 3).to(device)
         >>> # Try to compile and warm up a model with a 640x640 input
         >>> model = attempt_compile(model, device=device, imgsz=640, use_autocast=True, warmup=True)
 
     Notes:
-        - If the current PyTorch build does not provide torch.compile, the function returns the input model immediately.
-        - Compilation is lazy and runs at the first forward pass, so the inductor CPU prerequisite of a host C++
-          compiler is verified up front and the original model is returned if none is available.
+        - If the current PyTorch build does not provide torch.compile or `mode` is False, the function returns the input
+          model immediately.
+        - Compilation is lazy and runs at the first forward pass, so the inductor prerequisites (a host C++ compiler on
+          CPU, a working Triton on CUDA) are verified up front and the original model is returned if one is missing.
         - Warmup runs under torch.inference_mode and may use torch.autocast for CUDA/MPS to align compute precision.
         - CUDA devices are synchronized after warmup to account for asynchronous kernel execution.
     """
     if not hasattr(torch, "compile") or not mode:
         return model
-    if is_qat(model):
-        raise ValueError("QAT models do not support torch.compile. Use compile=False.")
 
     if mode is True:
         mode = "default"
     prefix = colorstr("compile:")
-    if device.type == "cpu":
-        try:  # compilation is lazy, so verify the inductor CPU requirement of a host C++ compiler before compiling
+    try:  # compilation is lazy, so verify the inductor prerequisites before compiling
+        if device.type == "cpu":
             from torch._inductor.cpp_builder import get_cpp_compiler
 
-            get_cpp_compiler()
-        except ImportError:
-            pass  # older torch without cpp_builder, defer to torch.compile
-        except Exception as e:
-            LOGGER.warning(f"{prefix} no C++ compiler found for the inductor backend, continuing uncompiled: {e}")
-            return model
+            get_cpp_compiler()  # host C++ compiler
+        elif device.type == "cuda":
+            from torch.utils._triton import has_triton
+
+            if not has_triton():  # e.g. Windows wheels or GPUs below compute capability 7.0
+                raise RuntimeError("no working Triton found")
+    except ImportError:
+        pass  # older torch without these probes, defer to torch.compile
+    except Exception as e:
+        LOGGER.warning(f"{prefix} inductor backend unavailable, continuing uncompiled: {e}")
+        return model
     LOGGER.info(f"{prefix} starting torch.compile with '{mode}' mode...")
     t0 = time.perf_counter()
     try:
@@ -1208,7 +1177,7 @@ def attempt_compile(
         t1 = time.perf_counter()
         with torch.inference_mode():
             if use_autocast and device.type in {"cuda", "mps"}:
-                with torch.autocast(device.type):
+                with autocast(True, device.type):
                     _ = model(dummy)
             else:
                 _ = model(dummy)

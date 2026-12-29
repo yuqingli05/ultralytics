@@ -6,36 +6,43 @@ import json
 from pathlib import Path
 
 from ultralytics.utils import LOGGER, YAML
-from ultralytics.utils.checks import check_requirements
+from ultralytics.utils.checks import check_requirements, parse_requirements
 
 
 def onnx2deepx(
     onnx_file: str | Path,
     imgsz: tuple[int, int],
     dataset,
+    channels: int = 3,
     metadata: dict | None = None,
     optimize: bool = False,
     prefix: str = "",
-) -> Path:
+) -> str:
     """Convert an ONNX model to DEEPX format using the DEEPX DX-Compiler.
 
     Args:
         onnx_file (str | Path): Input ONNX model path.
         imgsz (tuple[int, int]): Export image size as ``(height, width)``.
-        dataset (DataLoader): Calibration dataloader used to build the DEEPX config.
+        dataset (str | Path): Directory of calibration images that DX-COM reads.
+        channels (int, optional): Input channel count, matching the traced ONNX graph. Defaults to 3.
         metadata (dict | None, optional): Optional metadata to save as YAML. Defaults to None.
         optimize (bool, optional): If True, enables higher compiler optimization which reduces inference latency and
             increases compilation time. Defaults to False.
         prefix (str, optional): Logging prefix. Defaults to "".
 
     Returns:
-        (Path): Path to the exported DEEPX model directory.
+        (str): Path to the exported DEEPX model directory.
     """
-    try:
-        import dx_com
-    except ImportError:
-        check_requirements("dx_com", cmds="-f https://sdk.deepx.ai/release/dxcom/v2.3.0/index.html")
-        import dx_com
+    # dx_com requires GUI opencv-python, which would replace headless OpenCV, so install its other requirements only
+    check_requirements("dx_com>=2.5.0", cmds="--no-deps")
+    check_requirements(
+        [
+            f"{r.name}{r.specifier.partition(';')[0].strip()}"
+            for r in parse_requirements(package="dx_com")
+            if r.name != "opencv-python"
+        ]
+    )
+    import dx_com
 
     LOGGER.info(f"\n{prefix} starting export with DEEPX...")
 
@@ -45,17 +52,16 @@ def onnx2deepx(
     config_path = export_path / "config.json"
 
     config = {
-        "inputs": {"images": [1, 3, imgsz[0], imgsz[1]]},
+        "inputs": {"images": [1, channels, imgsz[0], imgsz[1]]},
         "calibration_num": 100,  # number of steps used during calibration
         "calibration_method": "ema",  # calibration method used during quantization
         "default_loader": {
-            # JSON needs str; ClassificationDataset stores its image directory as 'root' rather than 'img_path'
-            "dataset_path": str(getattr(dataset.dataset, "img_path", None) or dataset.dataset.root),
+            "dataset_path": str(dataset),  # JSON needs str
             "file_extensions": [val for x in ["jpeg", "jpg", "png"] for val in (x.lower(), x.upper())],
             "preprocessings": [
                 {"resize": {"mode": "pad", "size": imgsz[0], "pad_location": "edge", "pad_value": [114, 114, 114]}},
                 {"div": {"x": 255.0}},
-                {"convertColor": {"form": "BGR2RGB"}},
+                {"convertColor": {"form": "BGR2GRAY" if channels == 1 else "BGR2RGB"}},
                 {"transpose": {"axis": [2, 0, 1]}},
                 {"expandDim": {"axis": 0}},
             ],
@@ -70,4 +76,4 @@ def onnx2deepx(
     if metadata is not None:
         YAML.save(export_path / "metadata.yaml", metadata)
 
-    return export_path
+    return str(export_path)

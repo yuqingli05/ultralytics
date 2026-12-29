@@ -1,5 +1,5 @@
 ---
-title: Export Any PyTorch Model to ONNX & More
+title: Export PyTorch Models to ONNX & More
 comments: true
 description: Export any PyTorch model (timm, torchvision, or custom) to ONNX, OpenVINO, CoreML, TensorFlow, and more through one Ultralytics API, with no per-backend code.
 keywords: export PyTorch model, convert PyTorch to ONNX, PyTorch to CoreML, PyTorch to OpenVINO, PyTorch to TensorFlow, non-YOLO export, timm export, torchvision export, TorchScript export, NCNN export, MNN export, PaddlePaddle export, ExecuTorch export, Core AI export, LiteRT export, Ultralytics export utilities, torch.nn.Module export, model conversion, model deployment, PyTorch deployment
@@ -7,17 +7,16 @@ keywords: export PyTorch model, convert PyTorch to ONNX, PyTorch to CoreML, PyTo
 
 # How to Export Non-YOLO PyTorch Models with Ultralytics
 
-Ultralytics ships standalone export utilities under [`ultralytics.utils.export`](../reference/utils/export/engine.md) that wrap multiple backends behind one consistent interface. You can export any `torch.nn.Module`, including [timm](https://github.com/huggingface/pytorch-image-models) image models, [torchvision](https://docs.pytorch.org/vision/) classifiers and detectors, or your own custom architectures, to [ONNX](../integrations/onnx.md), [TorchScript](../integrations/torchscript.md), [OpenVINO](../integrations/openvino.md), [CoreML](../integrations/coreml.md), [NCNN](../integrations/ncnn.md), [PaddlePaddle](../integrations/paddlepaddle.md), [MNN](../integrations/mnn.md), [ExecuTorch](../integrations/executorch.md), [Core AI](../integrations/coreai.md), [TensorFlow SavedModel](../integrations/tf-savedmodel.md), and [TensorFlow Frozen Graph](../integrations/tf-graphdef.md) without learning each backend separately.
+Ultralytics ships standalone export utilities under [`ultralytics.utils.export`](../reference/utils/export/engine.md) that wrap multiple backends behind one consistent interface. You can export any `torch.nn.Module`, including [timm](https://github.com/huggingface/pytorch-image-models) image models, [torchvision](https://docs.pytorch.org/vision/) classifiers and detectors, or your own custom architectures, to [TorchScript](../integrations/torchscript.md), [ExportedProgram](../integrations/pt2.md), [ONNX](../integrations/onnx.md), [OpenVINO](../integrations/openvino.md), [CoreML](../integrations/coreml.md), [Core AI](../integrations/coreai.md), [TensorFlow SavedModel](../integrations/tf-savedmodel.md), [TensorFlow Frozen Graph](../integrations/tf-graphdef.md), [PaddlePaddle](../integrations/paddlepaddle.md), [MNN](../integrations/mnn.md), [NCNN](../integrations/ncnn.md), and [ExecuTorch](../integrations/executorch.md) without learning each backend separately.
 
-Deploying PyTorch models to production usually means juggling a different exporter for every target: `torch.onnx.export` for ONNX, `coremltools` for Apple devices, `onnx2tf` for TensorFlow, `pnnx` for NCNN, and so on. Each tool has its own API, dependency quirks, and output conventions. These utilities collapse that into a single calling pattern.
+[Deploying PyTorch models to production](https://www.ultralytics.com/glossary/model-deployment) usually means juggling a different exporter for every target: `torch.onnx.export` for ONNX, `coremltools` for Apple devices, `onnx2tf` for TensorFlow, `pnnx` for NCNN, and so on. Each tool has its own API, dependency quirks, and output conventions. These utilities collapse that into a single calling pattern.
 
 ## Why Use Ultralytics for Non-YOLO Export?
 
-- **One API across 11 formats:** learn a single calling convention instead of a dozen.
-- **Shared utility surface:** the export helpers live under `ultralytics.utils.export`, so once the backend packages are installed you can keep the same calling pattern across formats.
+- **One API across 12 formats:** learn a single calling convention instead of a dozen.
 - **Same code path as YOLO exports:** the same helpers power every Ultralytics YOLO export.
-- **FP16 and INT8 quantization** built in for formats that support it (OpenVINO, CoreML, and MNN; FP16 only for NCNN and Core AI).
-- **Works on CPU:** no GPU required for the export step itself, so you can run it locally on a laptop; CoreML export is not supported on Windows, and Core AI export needs macOS 26 or later on Apple silicon.
+- **FP16 and INT8 [quantization](https://www.ultralytics.com/glossary/model-quantization)** through one `quantize` argument for formats that support it.
+- **Works on CPU:** no GPU required for the export step itself, so you can run it locally on a laptop; CoreML export is not supported on Windows, and Core AI export needs macOS 26 or later on Apple silicon, or x86_64 Linux with glibc 2.34 or newer, with Python 3.11 to 3.15.
 
 ## Quick Start
 
@@ -35,25 +34,22 @@ torch2onnx(model, torch.randn(1, 3, 224, 224), output_file="resnet18.onnx")
 
 ## Supported Export Formats
 
-The `torch2*` functions take a standard `torch.nn.Module` and an example input tensor. MNN, TF SavedModel, and TF Frozen Graph go through an intermediate ONNX or Keras artifact. No YOLO-specific attributes are required in either case.
+The `torch2*` functions take a standard `torch.nn.Module` and an example input tensor. MNN, TF SavedModel, and TF Frozen Graph go through an intermediate ONNX file or TensorFlow function. No YOLO-specific attributes are required in either case.
 
-| Format          | Function                                                          | Install                                                             | Output                         |
-| --------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------ |
-| ONNX            | [`torch2onnx()`](../reference/utils/export/engine.md)             | `pip install onnx`                                                  | `.onnx` file                   |
-| TorchScript     | [`torch2torchscript()`](../reference/utils/export/torchscript.md) | included with PyTorch                                               | `.torchscript` file            |
-| OpenVINO        | [`torch2openvino()`](../reference/utils/export/openvino.md)       | `pip install openvino`                                              | `_openvino_model/` directory   |
-| CoreML          | [`torch2coreml()`](../reference/utils/export/coreml.md)           | `pip install coremltools`                                           | `.mlpackage`                   |
-| TF SavedModel   | [`onnx2saved_model()`](../reference/utils/export/tensorflow.md)   | [see detailed requirements below](#export-to-tensorflow-savedmodel) | `_saved_model/` directory      |
-| TF Frozen Graph | [`keras2pb()`](../reference/utils/export/tensorflow.md)           | [see detailed requirements below](#export-to-tensorflow-savedmodel) | `.pb` file                     |
-| NCNN            | [`torch2ncnn()`](../reference/utils/export/ncnn.md)               | `pip install ncnn pnnx`                                             | `_ncnn_model/` directory       |
-| MNN             | [`onnx2mnn()`](../reference/utils/export/mnn.md)                  | `pip install MNN`                                                   | `.mnn` file                    |
-| PaddlePaddle    | [`torch2paddle()`](../reference/utils/export/paddle.md)           | `pip install paddlepaddle x2paddle`                                 | `_paddle_model/` directory     |
-| ExecuTorch      | [`torch2executorch()`](../reference/utils/export/executorch.md)   | `pip install executorch`                                            | `_executorch_model/` directory |
-| Core AI         | [`torch2coreai()`](../reference/utils/export/coreai.md)           | `pip install coreai-torch` (macOS 26+ on Apple silicon)             | `.aimodel` directory           |
-
-!!! note "ONNX as an intermediate format"
-
-    [MNN](../integrations/mnn.md), [TF SavedModel](../integrations/tf-savedmodel.md), and TF Frozen Graph exports go through ONNX as an intermediate step. Export to ONNX first, then convert.
+| Format          | Function                                                               | Install                                                                                          | Output                         |
+| --------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------ |
+| TorchScript     | [`torch2torchscript()`](../reference/utils/export/torchscript.md)      | included with PyTorch                                                                            | `.torchscript` file            |
+| ExportedProgram | [`torch2exported_program()`](../reference/utils/export/torchscript.md) | included with PyTorch 2.9 or newer                                                               | `.pt2` file                    |
+| ONNX            | [`torch2onnx()`](../reference/utils/export/engine.md)                  | `pip install onnx`                                                                               | `.onnx` file                   |
+| OpenVINO        | [`torch2openvino()`](../reference/utils/export/openvino.md)            | `pip install openvino`                                                                           | `_openvino_model/` directory   |
+| CoreML          | [`torch2coreml()`](../reference/utils/export/coreml.md)                | `pip install coremltools`                                                                        | `.mlpackage`                   |
+| Core AI         | [`torch2coreai()`](../reference/utils/export/coreai.md)                | `pip install coreai-torch` (Apple silicon macOS 26+, x86_64 Linux glibc 2.34+; Python 3.11-3.15) | `.aimodel` directory           |
+| TF SavedModel   | [`onnx2saved_model()`](../reference/utils/export/tensorflow.md)        | [see detailed requirements below](#export-to-tensorflow-savedmodel)                              | `_saved_model/` directory      |
+| TF Frozen Graph | [`keras2pb()`](../reference/utils/export/tensorflow.md)                | [see detailed requirements below](#export-to-tensorflow-savedmodel)                              | `.pb` file                     |
+| PaddlePaddle    | [`torch2paddle()`](../reference/utils/export/paddle.md)                | [see detailed requirements below](#export-to-paddlepaddle)                                       | `_paddle_model/` directory     |
+| MNN             | [`onnx2mnn()`](../reference/utils/export/mnn.md)                       | `pip install MNN`                                                                                | `.mnn` file                    |
+| NCNN            | [`torch2ncnn()`](../reference/utils/export/ncnn.md)                    | `pip install ncnn pnnx`                                                                          | `_ncnn_model/` directory       |
+| ExecuTorch      | [`torch2executorch()`](../reference/utils/export/executorch.md)        | `pip install executorch`                                                                         | `_executorch_model/` directory |
 
 !!! tip "Embedding metadata"
 
@@ -101,6 +97,18 @@ from ultralytics.utils.export import torch2torchscript
 torch2torchscript(model, im, output_file="resnet18.torchscript")
 ```
 
+### Export to ExportedProgram
+
+No extra dependencies needed. Uses `torch.export` under the hood and requires PyTorch 2.9 or newer.
+
+```python
+from ultralytics.utils.export import torch2exported_program
+
+torch2exported_program(model, im, output_file="resnet18.pt2")
+```
+
+Pass `dynamic=True` to accept any batch and image size that the model itself supports. The function returns the program, so leave out `output_file` to pass it straight to another PyTorch compiler.
+
 ### Export to OpenVINO
 
 ```python
@@ -134,11 +142,30 @@ ct_model = torch2coreml(model, inputs, im, classifier_names=None, output_file="r
 
 For [classification](https://www.ultralytics.com/glossary/image-classification) models, pass a list of class names to `classifier_names` to add a classification head to the CoreML model.
 
-Requires `coremltools>=9.0`, `torch>=1.11`, and `numpy<=2.3.5`. Not supported on Windows.
+Requires `coremltools>=9.0` and `torch>=1.11`. Not supported on Windows.
 
 !!! warning "`BlobWriter not loaded` error"
 
     `coremltools>=9.0` ships wheels for Python 3.10–3.13 on macOS and Linux. On newer Python versions the native C extension fails to load. Use Python 3.10–3.13 for CoreML export.
+
+### Export to Core AI
+
+```python
+from ultralytics.utils.export import torch2coreai
+
+torch2coreai(model, im, output_file="resnet18.aimodel")
+```
+
+The `.aimodel` asset is a directory:
+
+```text
+resnet18.aimodel/
+├── main.mlirb
+├── main.hash
+└── metadata.json
+```
+
+Export runs on macOS 26 or later on Apple silicon, or on x86_64 Linux with glibc 2.34 or newer, with Python 3.11 to 3.15 (`pip install coreai-torch`), and `quantize=16` writes an FP16 asset that takes float16 inputs; the asset runs on iOS 27 and macOS 27. See the [Core AI integration](../integrations/coreai.md), including its note on FP16 assets that abort on load.
 
 ### Export to TensorFlow SavedModel
 
@@ -146,47 +173,40 @@ TF SavedModel export goes through ONNX as an intermediate step:
 
 ```python
 from ultralytics.utils.export import onnx2saved_model, torch2onnx
+from ultralytics.utils.export.tensorflow import check_tf_requirements
 
+check_tf_requirements()  # before torch2onnx imports onnx, so protobuf is installed only once
 torch2onnx(model, im, output_file="resnet18.onnx")
-keras_model = onnx2saved_model("resnet18.onnx", output_dir="resnet18_saved_model")
+function = onnx2saved_model("resnet18.onnx", output_dir="resnet18_saved_model")
 ```
 
-The function returns a Keras model and also generates FP32 and FP16 [LiteRT](../integrations/litert.md) files (`.tflite`) inside the output directory:
+The function converts the ONNX graph with a converter built into Ultralytics, writes the SavedModel, and returns the converted TensorFlow function, which takes the image in channels-last (NHWC) layout:
 
 ```text
 resnet18_saved_model/
 ├── saved_model.pb
 ├── variables/
 ├── assets/
-├── fingerprint.pb
-├── resnet18_float32.tflite
-└── resnet18_float16.tflite
+└── fingerprint.pb
 ```
 
-Pass `quantize=8` to add an INT8 `.tflite` alongside them.
+Pass `quantize=8` with `images`, a `(N, H, W, 3)` array of calibration images with values from 0 to 255, to also write `resnet18_full_integer_quant.tflite`, a full-integer INT8 [LiteRT](../integrations/litert.md) model with `int8` input and output.
 
-Requirements:
+Requirements, all in the `export-base` and `export-tensorflow` extras:
 
-- `tensorflow>=2.0.0,<=2.19.0`
-- `onnx2tf>=1.26.3,<1.29.0`
-- `tf_keras<=2.19.0`
-- `sng4onnx>=1.0.1`
-- `onnx_graphsurgeon>=0.3.26`
-- `ai-edge-litert>=1.2.0,<1.4.0` on macOS (`ai-edge-litert>=1.2.0` on other platforms)
-- `onnxslim>=0.1.82`
-- `onnx>=1.12.0,<2.0.0`
-- `protobuf>=5`
+- `tensorflow>=2.0.0` (`<=2.19.0` on macOS with Python 3.12 or older)
+- `onnx>=1.13.0,<2.0.0`
 
 ### Export to TensorFlow Frozen Graph
 
-Continuing from the SavedModel export above, convert the returned `keras_model` to a frozen `.pb` graph:
+Continuing from the SavedModel export above, write the returned `function` as a frozen `.pb` graph:
 
 ```python
 from pathlib import Path
 
 from ultralytics.utils.export import keras2pb
 
-keras2pb(keras_model, output_file=Path("resnet18_saved_model/resnet18.pb"))
+keras2pb(function, output_file=Path("resnet18_saved_model/resnet18.pb"))
 ```
 
 ### Export to NCNN
@@ -205,8 +225,6 @@ resnet18_ncnn_model/
 ├── model.ncnn.bin
 └── model_ncnn.py
 ```
-
-`torch2ncnn()` checks for `ncnn` and `pnnx` on first use.
 
 ### Export to MNN
 
@@ -233,15 +251,18 @@ The directory contains the PaddlePaddle model and parameter files:
 
 ```text
 resnet18_paddle_model/
-├── model.pdmodel
-└── model.pdiparams
+├── inference_model/
+│   ├── model.json
+│   └── model.pdiparams
+├── model.pdparams
+└── x2paddle_code.py
 ```
 
-Requires `x2paddle` and the correct PaddlePaddle distribution for your platform:
+Requires `x2paddle`, `six`, and a PaddlePaddle build, which is installed automatically if missing:
 
-- `paddlepaddle-gpu>=3.0.0,<3.3.0` on CUDA
-- `paddlepaddle==3.0.0` on ARM64 CPU
-- `paddlepaddle>=3.0.0,<3.3.0` on other CPUs
+- `paddlepaddle==3.0.0` on ARM64
+- `paddlepaddle>=3.0.0,<3.3.0` on other platforms, including CUDA machines; conversion does not need a GPU build
+- An installed `paddlepaddle-gpu>=3.0.0` from [PaddlePaddle's package index](https://www.paddlepaddle.org.cn/en/install/quick) is used instead. GPU builds are not on PyPI, so a GPU build older than 3.0.0 raises an error rather than being replaced by the CPU build.
 
 Not supported on NVIDIA Jetson.
 
@@ -260,26 +281,7 @@ resnet18_executorch_model/
 └── model.pte
 ```
 
-Requires `torch>=2.9.0` and a matching ExecuTorch runtime (`pip install executorch`). For runtime usage, see the [ExecuTorch integration](../integrations/executorch.md).
-
-### Export to Core AI
-
-```python
-from ultralytics.utils.export import torch2coreai
-
-torch2coreai(model, im, output_file="resnet18.aimodel")
-```
-
-The `.aimodel` asset is a directory:
-
-```text
-resnet18.aimodel/
-├── main.mlirb
-├── main.hash
-└── metadata.json
-```
-
-Export runs on macOS 26 or later on Apple silicon (`pip install coreai-torch`), and `quantize=16` writes an FP16 asset that takes float16 inputs; the asset runs on iOS 27 and macOS 27. See the [Core AI integration](../integrations/coreai.md), including its note on FP16 assets that abort on load.
+Requires `torch>=2.9.0` and a matching ExecuTorch runtime (`pip install executorch`). Pass the model and input on CPU, because capture on other devices writes a wrong `.pte` or crashes. For runtime usage, see the [ExecuTorch integration](../integrations/executorch.md).
 
 ## Verify Your Exported Model
 
@@ -301,12 +303,12 @@ onnx_model = ONNXBackend("resnet18.onnx", device=torch.device("cpu"))
 onnx_output = onnx_model(im)[0]
 
 diff = np.abs(pytorch_output - onnx_output).max()
-print(f"Max difference: {diff:.6f}")  # ~1e-6 for an FP32 ONNX export
+print(f"Max difference: {diff:.6f}")  # ~1e-5 for an FP32 ONNX export
 ```
 
 !!! tip "Expected difference"
 
-    The tolerance is per format, not global. On a ResNet-18 the FP32 exports land near `1e-6` for ONNX, TF SavedModel and LiteRT, and at exactly `0` for TorchScript. NCNN is the outlier at roughly `1e-2`: its CPU runtime enables FP16 packing and arithmetic by default, so an FP32 export still runs in half precision. A difference far above the format's own baseline points to unsupported ops, a wrong input shape, or a model not in eval mode. FP16 and INT8 exports have looser tolerances. Validate on real data instead of random tensors.
+    On a ResNet-18 most FP32 exports land within about `1e-5` of PyTorch, and TorchScript matches exactly. Three runtimes can still compute an FP32 export in reduced precision and land near `1e-2` to `1e-1`: NCNN enables FP16 arithmetic on CPUs that support it, `MNNBackend` loads models with `precision="low"`, and the OpenVINO CPU plugin automatically runs in FP16 under its default `PERFORMANCE` execution mode on some hardware, such as Apple silicon. A difference far above the format's own baseline points to unsupported ops, a wrong input shape, or a model not in eval mode. FP16 and INT8 exports have looser tolerances. Validate on real data instead of random tensors.
 
 For other runtimes, the input tensor name may differ. OpenVINO, for example, uses the model's forward-argument name (typically `x` for generic models), while `torch2onnx` defaults to `"images"`.
 
@@ -331,33 +333,32 @@ For raw tensors without Ultralytics [preprocessing](https://www.ultralytics.com/
 
 | Format                      | Backend                                                       | Input layout |
 | --------------------------- | ------------------------------------------------------------- | ------------ |
-| ONNX                        | [`ONNXBackend`](../reference/nn/backends/onnx.md)             | BCHW         |
 | TorchScript                 | [`TorchScriptBackend`](../reference/nn/backends/pytorch.md)   | BCHW         |
+| ExportedProgram             | [`TorchScriptBackend`](../reference/nn/backends/pytorch.md)   | BCHW         |
+| ONNX                        | [`ONNXBackend`](../reference/nn/backends/onnx.md)             | BCHW         |
 | OpenVINO                    | [`OpenVINOBackend`](../reference/nn/backends/openvino.md)     | BCHW         |
 | CoreML                      | [`CoreMLBackend`](../reference/nn/backends/coreml.md)         | BHWC         |
+| Core AI                     | [`CoreAIBackend`](../reference/nn/backends/coreai.md)         | BCHW         |
 | TF SavedModel, Frozen Graph | [`TensorFlowBackend`](../reference/nn/backends/tensorflow.md) | BHWC         |
 | LiteRT                      | [`LiteRTBackend`](../reference/nn/backends/litert.md)         | BCHW         |
-| NCNN                        | [`NCNNBackend`](../reference/nn/backends/ncnn.md)             | BCHW         |
 | PaddlePaddle                | [`PaddleBackend`](../reference/nn/backends/paddle.md)         | BCHW         |
 | MNN                         | [`MNNBackend`](../reference/nn/backends/mnn.md)               | BCHW         |
+| NCNN                        | [`NCNNBackend`](../reference/nn/backends/ncnn.md)             | BCHW         |
 | ExecuTorch                  | [`ExecuTorchBackend`](../reference/nn/backends/executorch.md) | BCHW         |
-| Core AI                     | [`CoreAIBackend`](../reference/nn/backends/coreai.md)         | BCHW         |
 
 `TensorFlowBackend` covers two formats and defaults to `format="saved_model"`, so pass `format="pb"` for a frozen graph.
 
 Three things the `YOLO()` route handles for you and a direct call does not:
 
 - **Input layout**: `CoreMLBackend` and `TensorFlowBackend` expect BHWC. Transpose first with `im.permute(0, 2, 3, 1)`; a BCHW tensor raises a shape mismatch.
-- **Autograd**: wrap calls in `torch.inference_mode()`. `TorchScriptBackend` returns a tensor that still carries a [gradient](https://www.ultralytics.com/glossary/gradient-descent) graph.
+- **Autograd**: wrap calls in `torch.inference_mode()`. `TorchScriptBackend` returns a tensor that still carries a gradient graph.
 - **Post-processing**: without metadata a backend leaves `task` as `None` and `names` empty. `LiteRTBackend` still denormalizes any 3-D output by image size on the assumption it holds YOLO boxes, which is wrong for a non-YOLO model with a 3-D output. Two-dimensional outputs such as classifier logits are unaffected.
 
 ## Known Limitations
 
-- **Multi-input support is uneven**: `torch2onnx` and `torch2openvino` accept a tuple or list of example tensors for models with multiple inputs. `torch2torchscript`, `torch2coreml`, `torch2ncnn`, `torch2paddle`, `torch2executorch`, and `torch2coreai` assume a single input tensor.
-- **ExecuTorch needs `flatc`**: The ExecuTorch runtime requires the FlatBuffers compiler. Install with `brew install flatbuffers` on macOS or `apt install flatbuffers-compiler` on Ubuntu.
-- **No embedded metadata**: the exports above carry no Ultralytics task or input-size metadata, so `YOLO()` cannot infer either and needs both passed explicitly. See [Run Your Exported Model](#run-your-exported-model).
+- **Multi-input support is uneven**: `torch2onnx`, `torch2openvino`, `torch2torchscript`, and `torch2exported_program` accept a tuple of example tensors for models with multiple inputs. `torch2coreml`, `torch2coreai`, `torch2ncnn`, `torch2paddle`, and `torch2executorch` assume a single input tensor.
 - **YOLO-only formats**: [Axelera](../integrations/axelera.md) and [Sony IMX500](../integrations/sony-imx500.md) exports require YOLO-specific model attributes and are not available for generic models.
-- **Platform-specific formats**: [TensorRT](../integrations/tensorrt.md) requires an NVIDIA GPU. [RKNN](../integrations/rockchip-rknn.md) requires the `rknn-toolkit2` SDK (Linux only). [Edge TPU](../integrations/edge-tpu.md) requires the `edgetpu_compiler` binary (Linux only).
+- **Platform-specific formats**: [TensorRT](../integrations/tensorrt.md) requires an NVIDIA GPU. [RKNN](../integrations/rockchip-rknn.md) requires the `rknn-toolkit2` SDK (Linux only). [Edge TPU](../integrations/edge-tpu.md) requires the `edgetpu_compiler` binary (x86_64 Linux only).
 
 ## Conclusion
 
@@ -367,15 +368,15 @@ These utilities take any PyTorch model from a plain `torch.nn.Module` to a deplo
 
 ### What models can I export with Ultralytics?
 
-Any `torch.nn.Module`. This includes models from timm, torchvision, or any custom PyTorch model. The model must be in evaluation mode (`model.eval()`) before export. ONNX and OpenVINO additionally accept a tuple of example tensors for multi-input models.
+Any `torch.nn.Module`. This includes models from timm, torchvision, or any custom PyTorch model. The model must be in evaluation mode (`model.eval()`) before export. ONNX, OpenVINO, TorchScript, and ExportedProgram additionally accept a tuple of example tensors for multi-input models.
 
 ### Which export formats work without a GPU?
 
-All supported formats (TorchScript, ONNX, OpenVINO, CoreML, TF SavedModel, TF Frozen Graph, NCNN, PaddlePaddle, MNN, ExecuTorch, Core AI) can export on CPU. No GPU is required for the export process itself. TensorRT is the only format that requires an NVIDIA GPU.
+All supported formats (TorchScript, ExportedProgram, ONNX, OpenVINO, CoreML, Core AI, TF SavedModel, TF Frozen Graph, PaddlePaddle, MNN, NCNN, ExecuTorch) can export on CPU. No GPU is required for the export process itself. TensorRT is the only format that requires an NVIDIA GPU.
 
 ### What Ultralytics version do I need?
 
-Use Ultralytics `>=8.4.38`, which includes the `ultralytics.utils.export` module and the standardized `output_file`/`output_dir` arguments.
+Use the latest release. The `quantize` argument needs Ultralytics `>=8.4.81`, and Core AI export needs `>=8.4.131` (`>=8.4.163` on Linux or with `coreai-torch>=0.4.3`).
 
 ### Can I export a torchvision model to CoreML for iOS deployment?
 
@@ -383,8 +384,8 @@ Yes. torchvision classifiers, detectors, and segmentation models export to `.mlp
 
 ### Can I quantize my exported model to INT8 or FP16?
 
-Yes, for several formats. Pass `quantize=16` for FP16 or `quantize=8` for INT8 when exporting to OpenVINO, CoreML, or MNN; NCNN and Core AI export FP32 by default, take `quantize=16` for FP16, and have no INT8 path. INT8 in OpenVINO additionally requires a `calibration_dataset` argument for [post-training quantization](https://www.ultralytics.com/glossary/model-quantization). See each format's integration page for quantization trade-offs.
+Yes, for several formats. Pass `quantize=16` for FP16 or `quantize=8` for INT8 when exporting to OpenVINO, CoreML, Core AI, or MNN. `onnx2saved_model` takes `quantize=8` for an INT8 LiteRT file. NCNN exports FP32 by default, takes `quantize=16` for FP16, and has no INT8 path. Core AI also supports `quantize="w8a16"` for INT8 weights with FP16 activations. For `quantize=8`, OpenVINO and Core AI require a `calibration_dataset` argument for [post-training quantization](https://www.ultralytics.com/glossary/model-quantization). See each format's integration page for quantization trade-offs.
 
 ### How do I verify an exported model matches the original?
 
-Run the original PyTorch model and the exported model on the same input, then compare outputs. Load the exported file with the matching backend (for example, [`ONNXBackend`](../reference/nn/backends/onnx.md) for ONNX) and check the maximum absolute difference. Judge the gap against the format's own baseline. For the ResNet-18 example above, FP32 ONNX, TF SavedModel and LiteRT sit near `1e-6`, TorchScript at `0`, and NCNN near `1e-2` because its CPU runtime defaults to FP16. A much larger gap points to unsupported ops, a wrong input shape, or a model not in eval mode. See [Verify Your Exported Model](#verify-your-exported-model) for a runnable example.
+Run the original PyTorch model and the exported model on the same input, then compare outputs. Load the exported file with the matching backend (for example, [`ONNXBackend`](../reference/nn/backends/onnx.md) for ONNX) and check the maximum absolute difference. Judge the gap against the format's own baseline: NCNN, `MNNBackend`, and OpenVINO on some CPUs can run FP32 exports in reduced precision and sit near `1e-2` to `1e-1`, while most other formats sit near `1e-5`. A much larger gap points to unsupported ops, a wrong input shape, or a model not in eval mode. See [Verify Your Exported Model](#verify-your-exported-model) for a runnable example.

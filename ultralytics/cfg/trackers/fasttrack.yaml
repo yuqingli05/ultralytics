@@ -3,14 +3,14 @@
 # FastTracker tracker defaults for mode="track"
 # Occlusion-aware ByteTrack-style tracker with lightweight Kalman rollback and init IoU suppression.
 # Paper: https://arxiv.org/abs/2508.14370
-# Docs: https://docs.ultralytics.com/modes/track
+# Documentation: https://docs.ultralytics.com/modes/track#fasttracker
 
 tracker_type: fasttrack # (str) Tracker backend: fasttrack
 track_high_thresh: 0.25 # (float) First-stage match threshold
 track_low_thresh: 0.1 # (float) Second-stage threshold for low-score matches
 new_track_thresh: 0.25 # (float) Start a new track if no match ≥ this
 track_buffer: 30 # (int) Frames to keep lost tracks alive
-match_thresh: 0.8 # (float) First-stage association similarity threshold
+match_thresh: 0.8 # (float) First-stage association cost threshold (higher = more lenient)
 fuse_score: True # (bool) Fuse detection score with IoU when matching
 
 # --- FastTracker-specific knobs ---

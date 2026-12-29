@@ -3,44 +3,34 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from ultralytics.models.yolo.detect import DetectionValidator
 from ultralytics.utils import LOGGER, RANK
 from ultralytics.utils.metrics import DepthMetrics
-from ultralytics.utils.plotting import plot_images
+from ultralytics.utils.torch_utils import interpolate_bilinear
 
 
 class DepthValidator(DetectionValidator):
     """Validator for YOLO depth estimation models.
 
-    Computes standard depth metrics: delta1, abs_rel, rmse, silog. Uses validation loss as the primary training signal.
+    Computes standard depth metrics: delta1, abs_rel, rmse, silog.
     """
 
-    def __init__(
-        self,
-        dataloader=None,
-        save_dir: str | Path | None = None,
-        args=None,
-        _callbacks: dict | None = None,
-    ) -> None:
-        """Initialize DepthValidator."""
-        super().__init__(dataloader, save_dir, args, _callbacks)
-        self.args.task = "depth"
+    task = "depth"
+    metrics_cls = DepthMetrics
 
     def init_metrics(self, model: torch.nn.Module) -> None:
         """Initialize the DepthMetrics accumulator with the dataset's depth range."""
-        self.metrics = DepthMetrics(max_depth=self.data.get("max_depth") or 100.0)
+        self.metrics.max_depth = self.data.get("max_depth") or 100.0
         self.metrics.clear_stats()
 
-    def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Preprocess batch — move to device, normalize images, and keep depth as float32."""
-        batch = super().preprocess(batch)
+    def preprocess_targets(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Move depth targets to the device as float32."""
+        batch = super().preprocess_targets(batch)
         batch["depth"] = batch["depth"].float()
         return batch
 
@@ -56,7 +46,7 @@ class DepthValidator(DetectionValidator):
         if preds.ndim == 3:
             preds = preds.unsqueeze(1)
         if preds.shape[-2:] != gt_depth.shape[-2:]:
-            preds = F.interpolate(preds.float(), size=gt_depth.shape[-2:], mode="bilinear", align_corners=True)
+            preds = interpolate_bilinear(preds.float(), gt_depth.shape[-2:], align_corners=True)
         self.metrics.update_stats(preds, gt_depth)
 
     def get_stats(self) -> dict[str, float]:
@@ -96,7 +86,7 @@ class DepthValidator(DetectionValidator):
         Uses "depth_val" as the row label (depth has no classes, where detection prints "all").
         """
         r = self.metrics.results_dict
-        n_images = len(self.dataloader.dataset) if self.dataloader is not None else (self.seen or 0)
+        n_images = self.num_images if self.dataloader is not None else (self.seen or 0)
         pf = "%22s" + "%11i" + "%11.4g" * 4  # label, Images, delta1, abs_rel, rmse, silog
         LOGGER.info(
             pf
@@ -110,11 +100,6 @@ class DepthValidator(DetectionValidator):
             )
         )
 
-    def finalize_metrics(self) -> None:
-        """Set final values for metrics speed."""
-        self.metrics.speed = self.speed
-        self.metrics.save_dir = self.save_dir
-
     def get_desc(self) -> str:
         """Return description for progress bar."""
         return ("%22s" + "%11s" * 5) % ("Class", "Images", "delta1", "abs_rel", "rmse", "silog")
@@ -125,11 +110,10 @@ class DepthValidator(DetectionValidator):
         Depth has no boxes/classes, so the detection-style plotter is replaced with a depth heatmap overlay
         through the shared ``plot_images`` path, matching the semantic-segmentation visualization style.
         """
-        plot_images(
+        self._plot_images(
             labels={"depth": preds},
             images=batch["img"],
             paths=batch["im_file"],
             fname=self.save_dir / f"val_batch{ni}_pred.jpg",
             names=self.names,
-            on_plot=self.on_plot,
         )

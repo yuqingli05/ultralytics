@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-
 import torch
 
 from ultralytics.data import YOLODataset
 from ultralytics.data.utils import get_split_fraction
 from ultralytics.models.yolo.detect import DetectionValidator
 from ultralytics.utils import colorstr, ops
+from ultralytics.utils.checks import check_imgsz
 
 __all__ = ("RTDETRValidator",)  # tuple or list
 
@@ -30,33 +28,19 @@ class RTDETRDataset(YOLODataset):
 
     Methods:
         load_image: Load one image from dataset index.
-        build_transforms: Build transformation pipeline for the dataset.
 
     Examples:
         Initialize an RT-DETR dataset
-        >>> dataset = RTDETRDataset(img_path="path/to/images", imgsz=640)
+        >>> dataset = RTDETRDataset(img_path="path/to/images", data={"names": {0: "person"}}, imgsz=640)
         >>> image, hw0, hw = dataset.load_image(0)
     """
-
-    def __init__(self, *args, data=None, **kwargs):
-        """Initialize the RTDETRDataset class by inheriting from the YOLODataset class.
-
-        This constructor sets up a dataset specifically optimized for the RT-DETR (Real-Time DEtection TRansformer)
-        model, building upon the base YOLODataset functionality.
-
-        Args:
-            *args (Any): Variable length argument list passed to the parent YOLODataset class.
-            data (dict | None): Dictionary containing dataset information. If None, default values will be used.
-            **kwargs (Any): Additional keyword arguments passed to the parent YOLODataset class.
-        """
-        super().__init__(*args, data=data, **kwargs)
 
     def load_image(self, i, rect_mode=False):
         """Load one image from dataset index 'i'.
 
         Args:
             i (int): Index of the image to load.
-            rect_mode (bool, optional): Whether to use rectangular mode for batch inference.
+            rect_mode (bool, optional): Whether to use rectangular resizing (preserving aspect ratio).
 
         Returns:
             im (np.ndarray): Loaded image as a NumPy array.
@@ -65,21 +49,20 @@ class RTDETRDataset(YOLODataset):
 
         Examples:
             Load an image from the dataset
-            >>> dataset = RTDETRDataset(img_path="path/to/images")
+            >>> dataset = RTDETRDataset(img_path="path/to/images", data={"names": {0: "person"}})
             >>> image, hw0, hw = dataset.load_image(0)
         """
         return super().load_image(i=i, rect_mode=rect_mode)
 
 
 class RTDETRValidator(DetectionValidator):
-    """RTDETRValidator extends the DetectionValidator class to provide validation capabilities specifically tailored for
-    the RT-DETR (Real-Time DETR) object detection model.
+    """Validator extending DetectionValidator for the RT-DETR (Real-Time DETR) object detection model.
 
     The class allows building of an RTDETR-specific dataset for validation, applies confidence thresholding for
     post-processing, and updates evaluation metrics accordingly.
 
     Attributes:
-        args (Namespace): Configuration arguments for validation.
+        args (SimpleNamespace): Configuration arguments for validation.
         data (dict): Dataset configuration dictionary.
 
     Methods:
@@ -98,24 +81,24 @@ class RTDETRValidator(DetectionValidator):
     """
 
     def build_dataset(self, img_path, mode="val", batch=None):
-        """Build an RTDETR Dataset.
+        """Build an RT-DETR dataset for training or validation.
 
         Args:
             img_path (str): Path to the folder containing images.
-            mode (str, optional): `train` mode or `val` mode, users are able to customize different augmentations for
-                each mode.
-            batch (int, optional): Size of batches, this is for `rect`.
+            mode (str, optional): Dataset mode, either 'train' or 'val'.
+            batch (int, optional): Batch size.
 
         Returns:
-            (RTDETRDataset): Dataset configured for RT-DETR validation.
+            (RTDETRDataset): Dataset configured for the specified mode.
         """
         return RTDETRDataset(
             img_path=img_path,
             imgsz=self.args.imgsz,
             batch_size=batch,
-            augment=False,  # no augmentation
+            augment=mode == "train",
             hyp=self.args,
-            rect=False,  # no rect
+            tile=self.args.tile,
+            rect=False,
             cache=self.args.cache or None,
             single_cls=self.args.single_cls or False,
             prefix=colorstr(f"{mode}: "),
@@ -123,15 +106,11 @@ class RTDETRValidator(DetectionValidator):
             data=self.data,
             fraction=1.0
             if self.data.get("complete")
-            else get_split_fraction(self.args.fraction, self.args.split or "val"),
+            else get_split_fraction(self.args.fraction, "train" if mode == "train" else self.args.split or "val"),
         )
 
-    def scale_preds(self, predn: dict[str, torch.Tensor], pbatch: dict[str, Any]) -> dict[str, torch.Tensor]:
-        """Return predictions unchanged as RT-DETR handles scaling in postprocessing."""
-        return predn
-
     def postprocess(
-        self, preds: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor]
+        self, preds: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...]
     ) -> list[dict[str, torch.Tensor]]:
         """Apply post-processing to prediction outputs.
 
@@ -152,38 +131,14 @@ class RTDETRValidator(DetectionValidator):
             preds = preds[0]
 
         bboxes, scores, labels = preds.split((4, 1, 1), dim=-1)
-        bboxes = ops.xywh2xyxy(bboxes) * self.args.imgsz
+        shape = check_imgsz(self.args.imgsz, stride=1, min_dim=2)
+        bboxes = ops.xywh2xyxy(bboxes) * bboxes.new_tensor(shape)[[1, 0, 1, 0]]
         scores, labels = scores.squeeze(-1), labels.squeeze(-1)
+        if self.args.classes is not None and not (self.args.single_cls and self.nc == 1):  # merged into class 0
+            scores = scores.masked_fill(~(labels[..., None] == labels.new_tensor(self.args.classes)).any(-1), 0)
         masks = [(score > self.args.conf).nonzero().squeeze(1)[: self.args.max_det] for score in scores]
 
         return [
             {"bboxes": bbox[m], "conf": score[m], "cls": label[m]}
             for bbox, score, label, m in zip(bboxes, scores, labels, masks)
         ]
-
-    def pred_to_json(self, predn: dict[str, torch.Tensor], pbatch: dict[str, Any]) -> None:
-        """Serialize YOLO predictions to COCO json format.
-
-        Args:
-            predn (dict[str, torch.Tensor]): Predictions dictionary containing 'bboxes', 'conf', and 'cls' keys with
-                bounding box coordinates, confidence scores, and class predictions.
-            pbatch (dict[str, Any]): Batch dictionary containing 'imgsz', 'ori_shape', 'ratio_pad', and 'im_file'.
-        """
-        path = Path(pbatch["im_file"])
-        stem = path.stem
-        image_id = int(stem) if stem.isnumeric() else stem
-        box = predn["bboxes"].clone()
-        box[..., [0, 2]] *= pbatch["ori_shape"][1] / self.args.imgsz  # native-space pred
-        box[..., [1, 3]] *= pbatch["ori_shape"][0] / self.args.imgsz  # native-space pred
-        box = ops.xyxy2xywh(box)  # xywh
-        box[:, :2] -= box[:, 2:] / 2  # xy center to top-left corner
-        for b, s, c in zip(box.tolist(), predn["conf"].tolist(), predn["cls"].tolist()):
-            self.jdict.append(
-                {
-                    "image_id": image_id,
-                    "file_name": path.name,
-                    "category_id": self.class_map[int(c)],
-                    "bbox": [round(x, 3) for x in b],
-                    "score": round(s, 5),
-                }
-            )

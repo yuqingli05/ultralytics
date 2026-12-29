@@ -9,6 +9,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from ultralytics.utils.torch_utils import TORCH_2_3
+
 __all__ = (
     "CBAM",
     "ChannelAttention",
@@ -22,13 +24,23 @@ __all__ = (
     "GhostConv",
     "Index",
     "LightConv",
+    "QuantConv2d",
     "RepConv",
     "SpatialAttention",
 )
 
 
 def autopad(k, p=None, d=1):  # kernel, padding, dilation
-    """Pad to 'same' shape outputs."""
+    """Compute padding for 'same' shape outputs.
+
+    Args:
+        k (int | list[int]): Kernel size.
+        p (int | list[int], optional): Padding. If None, it is computed automatically.
+        d (int): Dilation.
+
+    Returns:
+        (int | list[int]): Padding size.
+    """
     if d > 1:
         k = d * (k - 1) + 1 if isinstance(k, int) else [d * (x - 1) + 1 for x in k]  # actual kernel-size
     if p is None:
@@ -75,6 +87,8 @@ class Conv(nn.Module):
         Returns:
             (torch.Tensor): Output tensor.
         """
+        if self.training and x.device.type == "mps":  # MPS conv weight grads are slow on strided C2f chunk views
+            x = x.contiguous()
         return self.act(self.bn(self.conv(x)))
 
     def forward_fuse(self, x):
@@ -86,7 +100,12 @@ class Conv(nn.Module):
         Returns:
             (torch.Tensor): Output tensor.
         """
-        return self.act(self.conv(x))
+        conv, act = self.conv, self.act
+        if TORCH_2_3 and not torch.compiler.is_compiling() and torch.is_inference_mode_enabled():
+            hooks = conv._forward_hooks or conv._forward_pre_hooks or act._forward_hooks or act._forward_pre_hooks
+            if not hooks and not torch.jit.is_tracing():  # hooks and traces need the module calls
+                return act.forward(conv.forward(x))
+        return act(conv(x))
 
 
 class Conv2(Conv):
@@ -116,7 +135,7 @@ class Conv2(Conv):
         self.cv2 = nn.Conv2d(c1, c2, 1, s, autopad(1, p, d), groups=g, dilation=d, bias=False)  # add 1x1 conv
 
     def forward(self, x):
-        """Apply convolution, batch normalization and activation to input tensor.
+        """Apply the parallel main and 1x1 convolutions, then batch normalization and activation.
 
         Args:
             x (torch.Tensor): Input tensor.
@@ -126,25 +145,18 @@ class Conv2(Conv):
         """
         return self.act(self.bn(self.conv(x) + self.cv2(x)))
 
-    def forward_fuse(self, x):
-        """Apply fused convolution, batch normalization and activation to input tensor.
-
-        Args:
-            x (torch.Tensor): Input tensor.
-
-        Returns:
-            (torch.Tensor): Output tensor.
-        """
-        return self.act(self.bn(self.conv(x)))
-
     def fuse_convs(self):
-        """Fuse parallel convolutions."""
+        """Fold the 1x1 branch into the main convolution, leaving an exact plain `Conv` with batch normalization.
+
+        `BaseModel.fuse()` then folds batch normalization into the convolution and switches to the inherited
+        `Conv.forward_fuse`.
+        """
         w = torch.zeros_like(self.conv.weight.data)
         i = [x // 2 for x in w.shape[2:]]
         w[:, :, i[0] : i[0] + 1, i[1] : i[1] + 1] = self.cv2.weight.data.clone()
         self.conv.weight.data += w
         self.__delattr__("cv2")
-        self.forward = self.forward_fuse
+        self.forward = super().forward
 
 
 class LightConv(nn.Module):
@@ -164,7 +176,7 @@ class LightConv(nn.Module):
             c1 (int): Number of input channels.
             c2 (int): Number of output channels.
             k (int): Kernel size for depthwise convolution.
-            act (nn.Module): Activation function.
+            act (nn.Module, optional): Activation function. Defaults to nn.ReLU() if None.
         """
         super().__init__()
         act = nn.ReLU() if act is None else act
@@ -359,7 +371,8 @@ class RepConv(nn.Module):
     Attributes:
         conv1 (Conv): 3x3 convolution.
         conv2 (Conv): 1x1 convolution.
-        bn (nn.BatchNorm2d, optional): Batch normalization for identity branch.
+        bn (nn.BatchNorm2d | None): Batch normalization for identity branch.
+        conv (nn.Conv2d): Fused convolution, created by `fuse_convs()`.
         act (nn.Module): Activation function.
         default_act (nn.Module): Default activation function (SiLU).
 
@@ -375,14 +388,14 @@ class RepConv(nn.Module):
         Args:
             c1 (int): Number of input channels.
             c2 (int): Number of output channels.
-            k (int): Kernel size.
+            k (int): Kernel size. Must be 3.
             s (int): Stride.
-            p (int): Padding.
+            p (int): Padding. Must be 1.
             g (int): Groups.
             d (int): Dilation.
             act (bool | nn.Module): Activation function.
             bn (bool): Use batch normalization for identity branch.
-            deploy (bool): Deploy mode for inference.
+            deploy (bool): Deploy mode for inference (currently unused).
         """
         super().__init__()
         assert k == 3 and p == 1
@@ -422,8 +435,8 @@ class RepConv(nn.Module):
         """Calculate equivalent kernel and bias by fusing convolutions.
 
         Returns:
-            (torch.Tensor): Equivalent kernel
-            (torch.Tensor): Equivalent bias
+            kernel (torch.Tensor): Equivalent kernel.
+            bias (torch.Tensor): Equivalent bias.
         """
         kernel3x3, bias3x3 = self._fuse_bn_tensor(self.conv1)
         kernel1x1, bias1x1 = self._fuse_bn_tensor(self.conv2)
@@ -438,7 +451,7 @@ class RepConv(nn.Module):
             kernel1x1 (torch.Tensor): 1x1 convolution kernel.
 
         Returns:
-            (torch.Tensor): Padded 3x3 kernel.
+            (torch.Tensor | int): Padded 3x3 kernel, or 0 if `kernel1x1` is None.
         """
         if kernel1x1 is None:
             return 0
@@ -452,8 +465,8 @@ class RepConv(nn.Module):
             branch (Conv | nn.BatchNorm2d | None): Branch to fuse.
 
         Returns:
-            kernel (torch.Tensor): Fused kernel.
-            bias (torch.Tensor): Fused bias.
+            kernel (torch.Tensor | int): Fused kernel, or 0 if `branch` is None.
+            bias (torch.Tensor | int): Fused bias, or 0 if `branch` is None.
         """
         if branch is None:
             return 0, 0
@@ -470,7 +483,7 @@ class RepConv(nn.Module):
                 kernel_value = np.zeros((self.c1, input_dim, 3, 3), dtype=np.float32)
                 for i in range(self.c1):
                     kernel_value[i, i % input_dim, 1, 1] = 1
-                self.id_tensor = torch.from_numpy(kernel_value).to(branch.weight.device)
+                self.id_tensor = torch.from_numpy(kernel_value).to(branch.weight)
             kernel = self.id_tensor
             running_mean = branch.running_mean
             running_var = branch.running_var
@@ -502,12 +515,24 @@ class RepConv(nn.Module):
             para.detach_()
         self.__delattr__("conv1")
         self.__delattr__("conv2")
-        if hasattr(self, "nm"):
-            self.__delattr__("nm")
         if hasattr(self, "bn"):
             self.__delattr__("bn")
         if hasattr(self, "id_tensor"):
             self.__delattr__("id_tensor")
+
+
+class QuantConv2d(nn.Conv2d):
+    """Conv2d that rounds its input and weight to INT8 in every pass, for quantization-aware training."""
+
+    def forward(self, x):
+        """Convolve the input, rounded within its calibrated range, with the weight, rounded per channel."""
+        scale = self.weight.detach().abs().flatten(1).amax(1).float().clamp(min=1e-6) / 127  # valid for zeros too
+        if torch.jit.is_tracing():  # constants in the ONNX graph, as TensorRT needs
+            scale = torch.tensor(scale.tolist(), device=x.device)
+        zero = torch.zeros_like(scale, dtype=torch.int32)
+        x = torch.fake_quantize_per_tensor_affine(x, self.amax.float() / 127, zero[0], -128, 127)
+        weight = torch.fake_quantize_per_channel_affine(self.weight, scale, zero, 0, -128, 127)
+        return self._conv_forward(x, weight, self.bias)
 
 
 class ChannelAttention(nn.Module):

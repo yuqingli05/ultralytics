@@ -8,6 +8,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ultralytics.utils.torch_utils import TORCH_2_3
+
 
 def select_closest_cond_frames(frame_idx: int, cond_frame_outputs: dict[int, Any], max_cond_frame_num: int):
     """Select the closest conditioning frames to a given frame index.
@@ -70,7 +72,7 @@ def get_1d_sine_pe(pos_inds: torch.Tensor, dim: int, temperature: float = 10000)
         temperature (float, optional): Scaling factor for the frequency of the sinusoidal functions.
 
     Returns:
-        (torch.Tensor): Sinusoidal positional embeddings with shape (pos_inds.shape, dim).
+        (torch.Tensor): Sinusoidal positional embeddings with shape (*pos_inds.shape, dim).
 
     Examples:
         >>> pos = torch.tensor([0, 1, 2, 3])
@@ -90,7 +92,7 @@ def get_1d_sine_pe(pos_inds: torch.Tensor, dim: int, temperature: float = 10000)
 def init_t_xy(end_x: int, end_y: int, scale: float = 1.0, offset: int = 0):
     """Initialize 1D and 2D coordinate tensors for a grid of specified dimensions.
 
-    This function creates coordinate tensors for a grid with dimensions end_x × end_y. It generates a linear index
+    This function creates coordinate tensors for a grid with dimensions end_x x end_y. It generates a linear index
     tensor and corresponding x and y coordinate tensors.
 
     Args:
@@ -138,12 +140,11 @@ def compute_axial_cis(dim: int, end_x: int, end_y: int, theta: float = 10000.0, 
         >>> freqs_cis.shape
         torch.Size([64, 64])
     """
-    freqs_x = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
-    freqs_y = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
 
     t_x, t_y = init_t_xy(end_x, end_y, scale=scale_pos)
-    freqs_x = torch.outer(t_x, freqs_x)
-    freqs_y = torch.outer(t_y, freqs_y)
+    freqs_x = torch.outer(t_x, freqs)
+    freqs_y = torch.outer(t_y, freqs)
     freqs_cis_x = torch.polar(torch.ones_like(freqs_x), freqs_x)
     freqs_cis_y = torch.polar(torch.ones_like(freqs_y), freqs_y)
     return torch.cat([freqs_cis_x, freqs_cis_y], dim=-1)
@@ -186,8 +187,8 @@ def apply_rotary_enc(
     Args:
         xq (torch.Tensor): Query tensor to encode with positional information.
         xk (torch.Tensor): Key tensor to encode with positional information.
-        freqs_cis (torch.Tensor): Complex-valued frequency components for rotary encoding with shape matching the last
-            two dimensions of xq.
+        freqs_cis (torch.Tensor): Complex-valued frequency components for rotary encoding with shape (seq_len, dim //
+            2).
         repeat_freqs_k (bool, optional): Whether to repeat frequency components along sequence length dimension to match
             key sequence length.
 
@@ -202,24 +203,25 @@ def apply_rotary_enc(
         >>> freqs_cis = compute_axial_cis(64, 4, 4)  # For a 4x4 spatial grid with dim=64
         >>> q_encoded, k_encoded = apply_rotary_enc(xq, xk, freqs_cis)
     """
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2)) if xk.shape[-2] != 0 else None
-    freqs_cis = reshape_for_broadcast(freqs_cis, xq_)
-    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3)
+    real = TORCH_2_3 and torch.compiler.is_compiling()  # torch.compile fuses real math but not complex math
+    xq_ = xq.float().reshape(*xq.shape[:-1], -1, 2)
+    xk_ = xk.float().reshape(*xk.shape[:-1], -1, 2) if xk.shape[-2] != 0 else None
+    freqs = torch.view_as_real(reshape_for_broadcast(freqs_cis, xq_[..., 0]))
+
+    def rotate(x, f):
+        if real:
+            (a, b), (c, s) = x.unbind(-1), f.unbind(-1)
+            return torch.stack((a * c - b * s, a * s + b * c), -1).flatten(3)
+        return torch.view_as_real(torch.view_as_complex(x) * torch.view_as_complex(f)).flatten(3)  # faster in eager
+
+    xq_out = rotate(xq_, freqs).type_as(xq)
     if xk_ is None:
         # No keys to rotate, due to dropout
-        return xq_out.type_as(xq).to(xq.device), xk
-    # Repeat freqs along seq_len dim to match k seq_len
-    if repeat_freqs_k and (r := xk_.shape[-2] // xq_.shape[-2]) > 1:
-        # MPS doesn't support repeat on complex tensors, decompose to real representation
-        if freqs_cis.device.type == "mps":
-            freqs_cis = torch.view_as_real(freqs_cis)
-            freqs_cis = freqs_cis.repeat(*([1] * (freqs_cis.ndim - 3)), r, 1, 1)
-            freqs_cis = torch.view_as_complex(freqs_cis.contiguous())
-        else:
-            freqs_cis = freqs_cis.repeat(*([1] * (freqs_cis.ndim - 2)), r, 1)
-    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
-    return xq_out.type_as(xq).to(xq.device), xk_out.type_as(xk).to(xk.device)
+        return xq_out, xk
+    # Repeat freqs along seq_len dim to match k seq_len (as real values, MPS cannot repeat complex tensors)
+    if repeat_freqs_k and (r := xk.shape[-2] // xq.shape[-2]) > 1:
+        freqs = freqs.repeat(*([1] * (freqs.ndim - 3)), r, 1, 1)
+    return xq_out, rotate(xk_, freqs).type_as(xk)
 
 
 def window_partition(x: torch.Tensor, window_size: int):
@@ -322,8 +324,8 @@ def get_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor
         rel_pos_resized = rel_pos
 
     # Scale the coords with short length if shapes for q and k are different.
-    q_coords = torch.arange(q_size)[:, None] * max(k_size / q_size, 1.0)
-    k_coords = torch.arange(k_size)[None, :] * max(q_size / k_size, 1.0)
+    q_coords = torch.arange(q_size, device=rel_pos.device)[:, None] * max(k_size / q_size, 1.0)
+    k_coords = torch.arange(k_size, device=rel_pos.device)[None, :] * max(q_size / k_size, 1.0)
     relative_coords = (q_coords - k_coords) + (k_size - 1) * max(q_size / k_size, 1.0)
 
     return rel_pos_resized[relative_coords.long()]
@@ -339,7 +341,7 @@ def add_decomposed_rel_pos(
 ) -> torch.Tensor:
     """Add decomposed Relative Positional Embeddings to the attention map.
 
-    This function calculates and applies decomposed Relative Positional Embeddings as described in the MVITv2
+    This function calculates and applies decomposed Relative Positional Embeddings as described in the MViTv2
     paper. It enhances the attention mechanism by incorporating spatial relationships between query and key
     positions.
 
@@ -386,127 +388,18 @@ def add_decomposed_rel_pos(
     return attn
 
 
-def get_abs_pos(
-    abs_pos: torch.Tensor,
-    has_cls_token: bool,
-    hw: tuple[int, int],
-    retain_cls_token: bool = False,
-    tiling: bool = False,
-) -> torch.Tensor:
-    """Calculate absolute positional embeddings. If needed, resize embeddings and remove cls_token dimension for the
-    original embeddings.
+def get_abs_pos(abs_pos: torch.Tensor, hw: tuple[int, int]) -> torch.Tensor:
+    """Tile pretrained absolute positional embeddings to the input token grid, dropping the cls_token embedding.
 
     Args:
-        abs_pos (torch.Tensor): Absolute positional embeddings with shape (1, num_position, C).
-        has_cls_token (bool): If true, has 1 embedding in abs_pos for cls token.
+        abs_pos (torch.Tensor): Absolute positional embeddings with shape (1, 1 + size * size, C).
         hw (tuple[int, int]): Size of input image tokens.
-        retain_cls_token (bool): Whether to retain the cls_token.
-        tiling (bool): Whether to tile the embeddings, *instead* of interpolation (a la abs_win).
 
     Returns:
-        (torch.Tensor): Absolute positional embeddings after processing with shape (1, H, W, C) if retain_cls_token is
-            False, otherwise (1, 1+H*W, C).
+        (torch.Tensor): Absolute positional embeddings with shape (1, H, W, C).
     """
-    if retain_cls_token:
-        assert has_cls_token
-
     h, w = hw
-    if has_cls_token:
-        cls_pos = abs_pos[:, :1]
-        abs_pos = abs_pos[:, 1:]
-
-    xy_num = abs_pos.shape[1]
-    size = int(math.sqrt(xy_num))
-    assert size * size == xy_num
-
-    if size != h or size != w:
-        new_abs_pos = abs_pos.reshape(1, size, size, -1).permute(0, 3, 1, 2)
-        if tiling:
-            new_abs_pos = new_abs_pos.tile([1, 1] + [x // y + 1 for x, y in zip((h, w), new_abs_pos.shape[2:])])[
-                :, :, :h, :w
-            ]
-        else:
-            new_abs_pos = F.interpolate(
-                new_abs_pos,
-                size=(h, w),
-                mode="bicubic",
-                align_corners=False,
-            )
-
-        if not retain_cls_token:
-            return new_abs_pos.permute(0, 2, 3, 1)
-        else:
-            # add cls_token back, flatten spatial dims
-            assert has_cls_token
-            return torch.cat(
-                [cls_pos, new_abs_pos.permute(0, 2, 3, 1).reshape(1, h * w, -1)],
-                dim=1,
-            )
-
-    else:
-        if not retain_cls_token:
-            return abs_pos.reshape(1, h, w, -1)
-        else:
-            assert has_cls_token
-            return torch.cat([cls_pos, abs_pos], dim=1)
-
-
-def concat_rel_pos(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    q_hw: tuple[int, int],
-    k_hw: tuple[int, int],
-    rel_pos_h: torch.Tensor,
-    rel_pos_w: torch.Tensor,
-    rescale: bool = False,
-    relative_coords: torch.Tensor = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Concatenate rel pos coeffs to the q & k tensors, so that qk^T is now effectively including rel pos biases.
-
-    Args:
-        q (torch.Tensor): Query tensor with shape (B, L_q, C).
-        k (torch.Tensor): Key tensor with shape (B, L_k, C).
-        q_hw (tuple[int, int]): Spatial size of query tensors as (height, width).
-        k_hw (tuple[int, int]): Spatial size of key tensors as (height, width).
-        rel_pos_h (torch.Tensor): Relative positional embeddings for the height axis.
-        rel_pos_w (torch.Tensor): Relative positional embeddings for the width axis.
-        rescale (bool): Whether to rescale for use with SDPA, which would scale by the wrong factor due to the concat.
-        relative_coords (torch.Tensor | None): Precomputed relative coords index tensor.
-
-    Returns:
-        q (torch.Tensor): Query tensor padded so that qk^T accounts for relative position biases.
-        k (torch.Tensor): Key tensor padded so that qk^T accounts for relative position biases.
-    """
-    q_h, q_w = q_hw
-    k_h, k_w = k_hw
-
-    assert (q_h == q_w) and (k_h == k_w), "only square inputs supported"
-
-    if relative_coords is not None:
-        Rh = rel_pos_h[relative_coords]
-        Rw = rel_pos_w[relative_coords]
-    else:
-        Rh = get_rel_pos(q_h, k_h, rel_pos_h)
-        Rw = get_rel_pos(q_w, k_w, rel_pos_w)
-
-    B, _, dim = q.shape
-    r_q = q.reshape(B, q_h, q_w, dim)
-
-    old_scale = dim**0.5
-    new_scale = (dim + k_h + k_w) ** 0.5 if rescale else old_scale  # for sdpa
-    # attn will be divided by new_scale, but we want to divide q by old_scale
-    scale_ratio = new_scale / old_scale
-
-    rel_h = torch.einsum("bhwc,hkc->bhwk", r_q, Rh) * new_scale  # (B, q_h, q_w, k_h)
-    rel_w = torch.einsum("bhwc,wkc->bhwk", r_q, Rw) * new_scale  # (B, q_h, q_w, k_w)
-
-    eye_h = torch.eye(k_h, dtype=q.dtype, device=q.device)
-    eye_w = torch.eye(k_w, dtype=q.dtype, device=q.device)
-
-    eye_h = eye_h.view(1, k_h, 1, k_h).expand([B, k_h, k_w, k_h])
-    eye_w = eye_w.view(1, 1, k_w, k_w).expand([B, k_h, k_w, k_w])
-
-    q = torch.cat([r_q * scale_ratio, rel_h, rel_w], dim=-1).view(B, q_h * q_w, -1)
-    k = torch.cat([k.view(B, k_h, k_w, -1), eye_h, eye_w], dim=-1).view(B, k_h * k_w, -1)
-
-    return q, k
+    abs_pos = abs_pos[:, 1:]
+    size = int(math.sqrt(abs_pos.shape[1]))
+    abs_pos = abs_pos.reshape(1, size, size, -1)
+    return abs_pos.repeat(1, math.ceil(h / size), math.ceil(w / size), 1)[:, :h, :w]

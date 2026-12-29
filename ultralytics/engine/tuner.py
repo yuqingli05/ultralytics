@@ -1,7 +1,5 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
-"""
-Module provides functionalities for hyperparameter tuning of the Ultralytics YOLO models for object detection, instance
-segmentation, image classification, and pose estimation.
+"""Hyperparameter tuning for Ultralytics YOLO models across all supported tasks.
 
 Hyperparameter tuning is the process of systematically searching for the optimal set of hyperparameters
 that yield the best model performance. This is particularly crucial in deep learning models like YOLO,
@@ -11,7 +9,7 @@ Examples:
     Tune hyperparameters for YOLO26n on COCO8 at imgsz=640 and epochs=10 for 300 tuning iterations.
     >>> from ultralytics import YOLO
     >>> model = YOLO("yolo26n.pt")
-    >>> model.tune(data="coco8.yaml", epochs=10, iterations=300, optimizer="AdamW", plots=False, save=False, val=False)
+    >>> model.tune(data="coco8.yaml", epochs=10, iterations=300, plots=False, save=False, val=False)
 """
 
 from __future__ import annotations
@@ -27,6 +25,35 @@ from ultralytics.cfg import CFG_INT_KEYS, TASK2METRIC, get_cfg, get_save_dir
 from ultralytics.utils import LOGGER, YAML, callbacks, colorstr, remove_colorstr
 from ultralytics.utils.checks import check_requirements
 from ultralytics.utils.plotting import plot_tune_results
+
+DEFAULT_SPACE = {  # key: (min, max, gain(optional))
+    "lr0": (1e-5, 1e-2),  # initial learning rate (i.e. SGD=1E-2, Adam=1E-3)
+    "lrf": (0.01, 1.0),  # final learning rate fraction (lr0 * lrf)
+    "momentum": (0.7, 0.98, 0.3),  # SGD momentum/Adam beta1
+    "weight_decay": (0.0, 0.001),  # optimizer weight decay 5e-4
+    "warmup_epochs": (0.0, 5.0),  # warmup epochs (fractions ok)
+    "warmup_momentum": (0.0, 0.95),  # warmup initial momentum
+    "box": (1.0, 20.0),  # box loss gain
+    "cls": (0.1, 4.0),  # cls loss gain (scale with pixels)
+    "cls_pw": (0.0, 1.0),  # class weights power
+    "dfl": (0.4, 12.0),  # dfl loss gain
+    "hsv_h": (0.0, 0.1),  # image HSV-Hue augmentation (fraction)
+    "hsv_s": (0.0, 0.9),  # image HSV-Saturation augmentation (fraction)
+    "hsv_v": (0.0, 0.9),  # image HSV-Value augmentation (fraction)
+    "degrees": (0.0, 45.0),  # image rotation (+/- deg)
+    "translate": (0.0, 0.9),  # image translation (+/- fraction)
+    "scale": (0.0, 0.95),  # image scale (+/- gain)
+    "shear": (0.0, 10.0),  # image shear (+/- deg)
+    "perspective": (0.0, 0.001),  # image perspective (+/- fraction), range 0-0.001
+    "flipud": (0.0, 1.0),  # image flip up-down (probability)
+    "fliplr": (0.0, 1.0),  # image flip left-right (probability)
+    "bgr": (0.0, 1.0),  # image channel bgr (probability)
+    "mosaic": (0.0, 1.0),  # image mosaic (probability)
+    "mixup": (0.0, 1.0),  # image mixup (probability)
+    "cutmix": (0.0, 1.0),  # image cutmix (probability)
+    "copy_paste": (0.0, 1.0),  # segment/obb copy-paste (object fraction)
+    "close_mosaic": (0.0, 10.0),  # close dataloader mosaic (epochs)
+}
 
 
 class Tuner:
@@ -44,7 +71,7 @@ class Tuner:
         model (torch.nn.Module): Base model whose weights seed each iteration.
         callbacks (dict): Callback functions to be executed during tuning.
         prefix (str): Prefix string for logging messages.
-        mongodb (MongoClient): Optional MongoDB client for distributed tuning.
+        mongodb (MongoClient | None): Optional MongoDB client for distributed tuning.
         collection (Collection): MongoDB collection for storing tuning results.
 
     Methods:
@@ -56,23 +83,23 @@ class Tuner:
         >>> from ultralytics import YOLO
         >>> model = YOLO("yolo26n.pt")
         >>> model.tune(
-        >>>     data="coco8.yaml",
-        >>>     epochs=10,
-        >>>     iterations=300,
-        >>>     plots=False,
-        >>>     save=False,
-        >>>     val=False
-        >>> )
+        ...     data="coco8.yaml",
+        ...     epochs=10,
+        ...     iterations=300,
+        ...     plots=False,
+        ...     save=False,
+        ...     val=False,
+        ... )
 
         Tune with distributed MongoDB Atlas coordination across multiple machines:
         >>> model.tune(
-        >>>     data="coco8.yaml",
-        >>>     epochs=10,
-        >>>     iterations=300,
-        >>>     mongodb_uri="mongodb+srv://user:pass@cluster.mongodb.net/",
-        >>>     mongodb_db="ultralytics",
-        >>>     mongodb_collection="tune_results"
-        >>> )
+        ...     data="coco8.yaml",
+        ...     epochs=10,
+        ...     iterations=300,
+        ...     mongodb_uri="mongodb+srv://user:pass@cluster.mongodb.net/",
+        ...     mongodb_db="ultralytics",
+        ...     mongodb_collection="tuner_results",
+        ... )
 
         Tune with custom search space:
         >>> model.tune(space={"lr0": (1e-5, 1e-2), "momentum": (0.7, 0.98)})
@@ -86,35 +113,7 @@ class Tuner:
             _callbacks (dict | None, optional): Callback functions to be executed during tuning.
             model (torch.nn.Module, optional): Base model whose weights seed each iteration, built from args if None.
         """
-        self.space = args.pop("space", None) or {  # key: (min, max, gain(optional))
-            # 'optimizer': tune.choice(['SGD', 'Adam', 'AdamW', 'NAdam', 'RAdam', 'RMSProp']),
-            "lr0": (1e-5, 1e-2),  # initial learning rate (i.e. SGD=1E-2, Adam=1E-3)
-            "lrf": (0.01, 1.0),  # final OneCycleLR learning rate (lr0 * lrf)
-            "momentum": (0.7, 0.98, 0.3),  # SGD momentum/Adam beta1
-            "weight_decay": (0.0, 0.001),  # optimizer weight decay 5e-4
-            "warmup_epochs": (0.0, 5.0),  # warmup epochs (fractions ok)
-            "warmup_momentum": (0.0, 0.95),  # warmup initial momentum
-            "box": (1.0, 20.0),  # box loss gain
-            "cls": (0.1, 4.0),  # cls loss gain (scale with pixels)
-            "cls_pw": (0.0, 1.0),  # cls power weight
-            "dfl": (0.4, 12.0),  # dfl loss gain
-            "hsv_h": (0.0, 0.1),  # image HSV-Hue augmentation (fraction)
-            "hsv_s": (0.0, 0.9),  # image HSV-Saturation augmentation (fraction)
-            "hsv_v": (0.0, 0.9),  # image HSV-Value augmentation (fraction)
-            "degrees": (0.0, 45.0),  # image rotation (+/- deg)
-            "translate": (0.0, 0.9),  # image translation (+/- fraction)
-            "scale": (0.0, 0.95),  # image scale (+/- gain)
-            "shear": (0.0, 10.0),  # image shear (+/- deg)
-            "perspective": (0.0, 0.001),  # image perspective (+/- fraction), range 0-0.001
-            "flipud": (0.0, 1.0),  # image flip up-down (probability)
-            "fliplr": (0.0, 1.0),  # image flip left-right (probability)
-            "bgr": (0.0, 1.0),  # image channel bgr (probability)
-            "mosaic": (0.0, 1.0),  # image mosaic (probability)
-            "mixup": (0.0, 1.0),  # image mixup (probability)
-            "cutmix": (0.0, 1.0),  # image cutmix (probability)
-            "copy_paste": (0.0, 1.0),  # segment/obb copy-paste (object fraction)
-            "close_mosaic": (0.0, 10.0),  # close dataloader mosaic (epochs)
-        }
+        self.space = args.pop("space", None) or DEFAULT_SPACE
         mongodb_uri = args.pop("mongodb_uri", None)
         mongodb_db = args.pop("mongodb_db", "ultralytics")
         mongodb_collection = args.pop("mongodb_collection", "tuner_results")
@@ -152,6 +151,10 @@ class Tuner:
 
         Returns:
             (MongoClient): Connected MongoDB client instance.
+
+        Raises:
+            ConnectionFailure: If the connection still fails after `max_retries` attempts.
+            ServerSelectionTimeoutError: If server selection still times out after `max_retries` attempts.
         """
         check_requirements("pymongo")
 
@@ -183,7 +186,7 @@ class Tuner:
                 )
                 time.sleep(wait_time)
 
-    def _init_mongodb(self, mongodb_uri="", mongodb_db="", mongodb_collection=""):
+    def _init_mongodb(self, mongodb_uri: str, mongodb_db: str, mongodb_collection: str):
         """Initialize MongoDB connection for distributed tuning.
 
         Connects to MongoDB Atlas for distributed hyperparameter optimization across multiple machines. Each worker
@@ -191,12 +194,12 @@ class Tuner:
 
         Args:
             mongodb_uri (str): MongoDB connection string.
-            mongodb_db (str, optional): Database name.
-            mongodb_collection (str, optional): Collection name.
+            mongodb_db (str): Database name.
+            mongodb_collection (str): Collection name.
 
         Notes:
             - Creates a fitness index when workers start a new collection
-            - Falls back to local NDJSON mode if connection fails
+            - Raises the connection error if all connection retries fail
             - Uses connection pooling and retry logic for production reliability
         """
         self.mongodb = self._connect(mongodb_uri)
@@ -362,6 +365,9 @@ class Tuner:
 
         Returns:
             (dict[str, float]): A dictionary containing mutated hyperparameters.
+
+        Raises:
+            RuntimeError: If no unique mutation can be generated or the search space has no mutable range.
         """
         history = None
 
@@ -372,12 +378,7 @@ class Tuner:
                     "_id", 1
                 )
             ):
-                history = np.array(
-                    [
-                        [r["fitness"]] + [r["hyperparameters"].get(k, self.args.get(k)) for k in self.space]
-                        for r in results
-                    ]
-                )
+                history = self._local_results_to_array(results)
             else:
                 from pymongo.errors import DuplicateKeyError
 
@@ -477,7 +478,7 @@ class Tuner:
 
         Args:
             iterations (int): The number of generations to run the evolution for.
-            cleanup (bool): Whether to delete iteration weights to reduce storage space during tuning.
+            cleanup (bool): Whether to delete non-best iteration run directories to reduce storage space during tuning.
         """
         from ultralytics.engine.trainer import MultiTrainer
 
@@ -585,10 +586,7 @@ class Tuner:
                     [
                         f"{self.prefix}Best fitness={fitness[best_idx]} observed at iteration {best_idx + 1}",
                         f"{self.prefix}Best fitness metrics are {self._best_metrics(best_result)}",
-                        (
-                            f"{self.prefix}Best fitness model is "
-                            f"{self.tune_dir / 'weights' if len(best_result.get('datasets', {})) == 1 else 'not saved for multi-dataset tuning'}"
-                        ),
+                        f"{self.prefix}Best fitness model is {self.tune_dir / 'weights'}",
                     ]
                 )
             header = "\n".join(header_lines)

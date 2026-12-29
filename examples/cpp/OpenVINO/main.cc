@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
     yolo::Config config;
     config.model_path = yolo::ArgValue(argc, argv, "--model", "yolo26n.onnx");
     config.conf = std::stof(yolo::ArgValue(argc, argv, "--conf", "0.25"));
-    config.iou = std::stof(yolo::ArgValue(argc, argv, "--iou", "0.45"));
+    config.iou = std::stof(yolo::ArgValue(argc, argv, "--iou", std::to_string(config.iou)));
     config.device = yolo::ArgValue(argc, argv, "--device", "AUTO");
     const std::string source = yolo::ArgValue(argc, argv, "--source", "bus.jpg");
     const std::string output = yolo::ArgValue(argc, argv, "--out", "result.jpg");
@@ -29,11 +29,11 @@ int main(int argc, char** argv) {
 
     yolo::Predictor predictor(config);
     const std::vector<std::string>& names = predictor.names();
-    std::cout << "Model: " << config.model_path << " | task: " << yolo::TaskName(predictor.task())
-              << " | classes: " << names.size() << std::endl;
 
     cv::Mat semantic;
     std::vector<yolo::Result> results = predictor.predict(image, semantic);
+    std::cout << "Model: " << config.model_path << " | task: " << yolo::TaskName(predictor.task())
+              << " | classes: " << names.size() << std::endl;
 
     cv::Mat canvas = image.clone();
     yolo::RenderAndPrint(canvas, predictor.task(), results, names, semantic);

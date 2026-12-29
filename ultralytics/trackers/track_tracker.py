@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
+import sys
 from collections import deque
 from functools import wraps
 from typing import Any
 
 import numpy as np
-import torch
 
 from ultralytics.utils.metrics import bbox_ioa
 
 from ..utils import LOGGER
 from .basetrack import TrackState
 from .bot_sort import BOTrack
+from .utils import matching
 from .utils.gmc import GMC
 from .utils.kalman_filter import KalmanFilterXYWH
-from .utils.reid import smooth_feature
+from .utils.reid import build_encoder, smooth_feature
 from .utils.stracks import joint_stracks, merge_track_pools, multi_gmc, parse_bboxes
 
 # Corner index arrays (LT, LB, RT, RB of an (x1,y1,x2,y2) box) for angle-distance vectorization.
@@ -32,6 +33,9 @@ def _hmiou_distance(tracks_a: list[TTSTrack], tracks_b: list[TTSTrack]) -> tuple
     n, m = len(tracks_a), len(tracks_b)
     if n == 0 or m == 0:
         return np.zeros((n, m), dtype=np.float32), np.ones((n, m), dtype=np.float32)
+    if tracks_a[0].angle is not None:
+        iou_dist = matching.iou_distance(tracks_a, tracks_b)
+        return 1.0 - iou_dist, iou_dist
     boxes_a = np.ascontiguousarray([track.xyxy for track in tracks_a], dtype=np.float32)
     boxes_b = np.ascontiguousarray([track.xyxy for track in tracks_b], dtype=np.float32)
     iou_sim = bbox_ioa(boxes_a, boxes_b, iou=True)
@@ -74,7 +78,7 @@ def _confidence_distance(tracks: list[TTSTrack], dets: list[TTSTrack]) -> np.nda
     return np.abs(track_proj_scores[:, None] - det_scores[None])
 
 
-def _iterative_associate(cost: np.ndarray, match_thr: float, reduce_step: float = 0.05) -> tuple[list]:
+def _iterative_associate(cost: np.ndarray, match_thr: float, reduce_step: float = 0.05) -> tuple[list, list, list]:
     """Greedy mutually-nearest matching with a threshold that shrinks each iteration.
 
     Returns (matches, unmatched_tracks, unmatched_dets).
@@ -115,8 +119,8 @@ def _track_aware_nms(
     n_tracks, n_dets = len(tracks), len(dets)
     if n_tracks + n_dets < 2:
         return allow.tolist()
-    boxes = np.ascontiguousarray([obj.xyxy for obj in tracks + dets], dtype=np.float32)
-    iou = bbox_ioa(boxes, boxes, iou=True)
+    objs = tracks + dets
+    iou = 1.0 - matching.iou_distance(objs, objs)
 
     if n_tracks:
         allow &= iou[n_tracks:, :n_tracks].max(axis=1) <= tai_thr
@@ -133,40 +137,40 @@ def _track_aware_nms(
     return allow.tolist()
 
 
-def attach_raw_preds_hook(predictor) -> None:
-    """Wrap `predictor.postprocess` to capture raw pre-NMS predictions and inputs (idempotent)."""
+def attach_raw_preds_hook(predictor: Any) -> None:
+    """Attach loose-NMS alternatives to their results so source-level recovery can follow tile merging."""
     if hasattr(predictor, "_orig_postprocess"):
         return
     orig = predictor.postprocess
 
     @wraps(orig)
     def _wrapped(preds, img, orig_imgs, *args, **kwargs):
+        if predictor.args.mode != "track":  # plain predict() on this predictor needs no capture
+            return orig(preds, img, orig_imgs, *args, **kwargs)
         raw = preds[0] if isinstance(preds, (list, tuple)) else preds  # PyTorch models return [inference, extras]
-        # clone() so the in-place NMS xywh->xyxy conversion can't mutate this capture; keep source device for box_iou
-        predictor._raw_preds = raw.detach().clone() if isinstance(raw, torch.Tensor) else raw
-        predictor._postprocess_im = img
-        predictor._postprocess_im0s = orig_imgs
-        return orig(preds, img, orig_imgs, *args, **kwargs)
+        # Both passes own their coordinates: NMS converts xywh to xyxy in place.
+        loose = orig(raw.clone(), img, orig_imgs, iou=_LOOSE_NMS_IOU)
+        results = orig(preds, img, orig_imgs, *args, **kwargs)
+        for tight, alternative in zip(results, loose):
+            tight._loose = (alternative, _LOOSE_NMS_IOU)
+        return results
 
     predictor._orig_postprocess = orig
     predictor.postprocess = _wrapped
 
 
-def compute_dets_del(predictor) -> list | None:
-    """Return per-batch `(xywh, conf, cls)` tuples for detections the tight NMS dropped, or None if unavailable."""
-    raw = getattr(predictor, "_raw_preds", None)
-    if raw is None or not isinstance(raw, torch.Tensor):
+def compute_dets_del(predictor: Any) -> list | None:
+    """Return per-batch `(xywh, conf, cls)` tuples (`xywhr` for OBB) for detections tight NMS dropped, or None."""
+    if not predictor.results or not hasattr(predictor.results[0], "_loose"):
         return None
     from ultralytics.utils import ops
     from ultralytics.utils.metrics import box_iou
 
-    loose_results = predictor._orig_postprocess(
-        raw, predictor._postprocess_im, predictor._postprocess_im0s, iou=_LOOSE_NMS_IOU
-    )
-
     is_obb = predictor.args.task == "obb"
     out = []
-    for loose, tight in zip(loose_results, predictor.results):
+    for tight in predictor.results:
+        loose, _ = tight._loose
+        del tight._loose
         tight_boxes = tight.obb if is_obb else tight.boxes
         loose_boxes = loose.obb if is_obb else loose.boxes
         if len(loose_boxes) == 0 or len(tight_boxes) == 0:
@@ -179,13 +183,11 @@ def compute_dets_del(predictor) -> list | None:
             continue
         dels = loose_boxes.data[mask].cpu()
         if is_obb:
-            xywh = dels[:, :5].numpy()  # xywhr
-            out.append((xywh, dels[:, 5].numpy(), dels[:, 6].numpy()))
+            out.append((dels[:, :5].numpy(), dels[:, 5].numpy(), dels[:, 6].numpy()))
         else:
             xywh = ops.xyxy2xywh(dels[:, :4]).numpy()
             out.append((xywh, dels[:, 4].numpy(), dels[:, 5].numpy()))
 
-    predictor._raw_preds = None
     return out
 
 
@@ -265,67 +267,53 @@ class TTSTrack(BOTrack):
         target = frame_id - dt
         for fid, box in self._history:
             if fid == target:
-                return box.copy()
+                return box
         if self._history:
-            return self._history[-1][1].copy()
+            return self._history[-1][1]
         return self.xyxy
 
     def activate(self, kalman_filter: KalmanFilterXYWH, frame_id: int) -> None:
-        """Initialize Kalman state and promote to New state."""
-        self.kalman_filter = kalman_filter
-        self.track_id = self.next_id()
-        self.mean, self.covariance = kalman_filter.initiate(self.convert_coords(self._tlwh))
+        """Initialize Kalman state and set the track to New, or directly to Tracked when `min_track_len <= 1`."""
+        super().activate(kalman_filter, frame_id)
         self._history.append((frame_id, self.xyxy))
-        self.tracklet_len = 0
-        self.state = TrackState.Tracked if self.min_track_len <= 1 else TrackState.New
+        if self.min_track_len > 1:
+            self.state = TrackState.New
         self.is_activated = frame_id == 1 or self.state == TrackState.Tracked
-        self.frame_id = self.start_frame = frame_id
 
-    def re_activate(self, new_track, frame_id: int, new_id: bool = False) -> None:
+    def re_activate(self, new_track: TTSTrack, frame_id: int, new_id: bool = False) -> None:
         """Rebind a lost track to a fresh detection via NSA-Kalman."""
         self.prev_score = self.score
-        self.mean, self.covariance = self.kalman_filter.update(
-            self.mean, self.covariance, self.convert_coords(new_track.tlwh), confidence=new_track.score
-        )
+        self._update_from_detection(new_track, frame_id, confidence=new_track.score)
         self._history.append((frame_id, self.xyxy))
-        self.score = new_track.score  # set before update_features so the EMA weight uses the current confidence
         if new_track.curr_feat is not None:
             self.update_features(new_track.curr_feat)
         self.tracklet_len = 0
         self.state = TrackState.Tracked
         self.is_activated = True
-        self.frame_id = frame_id
         if new_id:
             self.track_id = self.next_id()
-        self.cls, self.angle, self.idx = new_track.cls, new_track.angle, new_track.idx
 
-    def update(self, new_track, frame_id: int) -> None:
+    def update(self, new_track: TTSTrack, frame_id: int) -> None:
         """Update a matched track with a new detection; promote to Tracked after min_track_len."""
-        self.frame_id = frame_id
         self.tracklet_len += 1
         self.prev_score = self.score
-        self.mean, self.covariance = self.kalman_filter.update(
-            self.mean, self.covariance, self.convert_coords(new_track.tlwh), confidence=new_track.score
-        )
-        self._history.append((frame_id, new_track.xyxy))
-
-        velocity = np.zeros((4, 2), dtype=np.float32)
+        self._update_from_detection(new_track, frame_id, confidence=new_track.score)
         curr_box = new_track.xyxy
+        velocity = np.zeros((4, 2), dtype=np.float32)
         for dt in range(1, self._delta_t + 1):
             delta = curr_box - self.get_history_box(frame_id, dt)
             dx, dy = delta[_CORNER_DX_IDX], delta[_CORNER_DY_IDX]
             norm = np.sqrt(dx * dx + dy * dy) + 1e-5
-            velocity += np.stack([dx / norm, dy / norm], axis=-1) / dt
-        self.velocity = velocity / self._delta_t
+            velocity[:, 0] += dx / (norm * dt)
+            velocity[:, 1] += dy / (norm * dt)
+        self.velocity = velocity / sum(1.0 / dt for dt in range(1, self._delta_t + 1))
+        self._history.append((frame_id, curr_box))
 
-        self.score = new_track.score  # set before update_features so the EMA weight uses the current confidence
         if new_track.curr_feat is not None:
             self.update_features(new_track.curr_feat)
-
         if self.state == TrackState.Tracked or self.tracklet_len + 1 >= self.min_track_len:
             self.state = TrackState.Tracked
             self.is_activated = True
-        self.cls, self.angle, self.idx = new_track.cls, new_track.angle, new_track.idx
 
     def __repr__(self) -> str:
         """Short string representation of the track."""
@@ -345,7 +333,7 @@ class TRACKTRACK:
         lost_stracks (list[TTSTrack]): Tracks that lost their detection but remain within the buffer window.
         frame_id (int): Current frame index.
         args (Any): Parsed tracker configuration.
-        max_time_lost (int): Frame budget before a lost track is removed (scaled to source frame rate).
+        max_time_lost (int): Frames a lost track is kept before removal, from `track_buffer`.
         kalman_filter (KalmanFilterXYWH): Kalman filter for new-track initialization.
         match_thr (float): Cost gate for the main iterative assignment.
         lost_match_thr (float): Cost gate for the optional relaxed lost-rebind pass; 0 disables it.
@@ -358,8 +346,13 @@ class TRACKTRACK:
 
     Examples:
         Initialize and run on a single frame
+        >>> from ultralytics import YOLO
+        >>> from ultralytics.utils import YAML, IterableSimpleNamespace
+        >>> from ultralytics.utils.checks import check_yaml
+        >>> args = IterableSimpleNamespace(**YAML.load(check_yaml("tracktrack.yaml")))
         >>> tracker = TRACKTRACK(args)
-        >>> tracked_objects = tracker.update(yolo_results, img=image)
+        >>> result = YOLO("yolo26n.pt")("https://ultralytics.com/images/bus.jpg")[0]
+        >>> tracked_objects = tracker.update(result.boxes.cpu().numpy(), img=result.orig_img)
     """
 
     def __init__(self, args):
@@ -372,10 +365,12 @@ class TRACKTRACK:
         self.tracked_stracks: list[TTSTrack] = []
         self.lost_stracks: list[TTSTrack] = []
         self.removed_stracks: list[TTSTrack] = []
+        self.removed_stracks_frame: list[TTSTrack] = []
         self.frame_id = 0
         self.args = args
         self.max_time_lost = args.track_buffer
         self.kalman_filter = KalmanFilterXYWH()
+        self._ids = iter(range(1, sys.maxsize))
 
         self.match_thr = getattr(args, "match_thresh", 0.7)
         self.lost_match_thr = getattr(args, "lost_match_thr", 0.0)
@@ -391,15 +386,12 @@ class TRACKTRACK:
         self.min_track_len = getattr(args, "min_track_len", 3)
 
         self.gmc = GMC(method=getattr(args, "gmc_method", "sparseOptFlow"))
-
-        from .utils.reid import build_encoder
-
         self.encoder = build_encoder(
             getattr(args, "with_reid", False), getattr(args, "model", "auto"), getattr(args, "device", None)
         )
 
     @classmethod
-    def setup_predictor(cls, predictor):
+    def setup_predictor(cls, predictor: Any) -> None:
         """Attach the raw-predictions hook for Track-Aware Initialization (detect/obb only).
 
         Recovered (loose-NMS) detections are box-only and have no row in the post-NMS Results, so on segment/pose
@@ -408,12 +400,16 @@ class TRACKTRACK:
         """
         from ultralytics.models.yolo.detect import DetectionPredictor
 
-        if predictor.args.task in {"detect", "obb"} and isinstance(predictor, DetectionPredictor):
+        if (
+            predictor.args.task in {"detect", "obb"}
+            and isinstance(predictor, DetectionPredictor)
+            and not getattr(predictor.model, "end2end", False)
+        ):
             attach_raw_preds_hook(predictor)
 
     @classmethod
-    def compute_frame_extras(cls, predictor):
-        """Return per-batch ``(xywh, conf, cls)`` tuples for detections dropped by tight NMS."""
+    def compute_frame_extras(cls, predictor: Any) -> list | None:
+        """Return per-batch ``(xywh, conf, cls)`` tuples (``xywhr`` for OBB) for detections dropped by tight NMS."""
         return compute_dets_del(predictor)
 
     def _cost_matrix(self, tracks: list[TTSTrack], dets: list[TTSTrack]) -> np.ndarray:
@@ -446,18 +442,34 @@ class TRACKTRACK:
             multi_gmc(pool, warp)
 
     def update(self, results, img: np.ndarray | None = None, dets_del=None, **kwargs) -> np.ndarray:
-        """Advance the tracker by one frame and return an `(N, 8)` array of `[x1, y1, x2, y2, id, score, cls, idx]`."""
+        """Advance the tracker by one frame and return the tracks updated in this frame.
+
+        Args:
+            results (Any): NumPy-backed detections (e.g. `Boxes` or `OBB` after `.cpu().numpy()`) exposing `conf`,
+                `cls`, and `xywh` (or `xywhr`), and supporting boolean indexing.
+            img (np.ndarray | None): Current BGR frame, used for GMC and external ReID models.
+            dets_del (tuple[np.ndarray, np.ndarray, np.ndarray] | None): Optional `(xywh, conf, cls)` detections
+                (`xywhr` for OBB) dropped by tight NMS and recovered with a looser NMS, used as extra
+                low-priority candidates.
+            **kwargs (Any): Additional inputs; `feats` supplies per-detection features for native (`model="auto"`) ReID.
+
+        Returns:
+            (np.ndarray): Array of shape (N, 8) with `[x1, y1, x2, y2, track_id, score, cls, idx]` rows, or (N, 9) with
+                `[x, y, w, h, angle, track_id, score, cls, idx]` rows for OBB.
+        """
         self.frame_id += 1
         activated, refind, lost, removed = [], [], [], []
 
         scores = np.asarray(results.conf)  # keep masks numpy; numpy coerces a 1-element torch bool mask via __index__
         boxes = parse_bboxes(results)
-        high_mask = scores >= self.args.track_high_thresh
-        low_mask = (scores > self.args.track_low_thresh) & (scores < self.args.track_high_thresh)
+        valid = (boxes[:, 2] > 0) & (boxes[:, 3] > 0)
+        high_mask = valid & (scores >= self.args.track_high_thresh)
+        low_mask = valid & (scores > self.args.track_low_thresh) & (scores < self.args.track_high_thresh)
 
         def _new_track(box, score, cls, feat=None):
             track = TTSTrack(box, score, cls, feat) if feat is not None else TTSTrack(box, score, cls)
             track.min_track_len = self.min_track_len
+            track.next_id = self._ids.__next__  # IDs are per tracker, so other trackers cannot reissue them
             return track
 
         high_boxes, high_scores, high_cls = boxes[high_mask], scores[high_mask], results.cls[high_mask]
@@ -480,7 +492,7 @@ class TRACKTRACK:
         dets_recovered: list[TTSTrack] = []
         if dets_del is not None:
             del_xywh, del_conf, del_cls = dets_del
-            mask = del_conf > self.args.track_high_thresh
+            mask = (del_conf > self.args.track_high_thresh) & (del_xywh[:, 2] > 0) & (del_xywh[:, 3] > 0)
             if mask.any():
                 del_boxes = np.concatenate([del_xywh[mask], -np.ones((mask.sum(), 1))], axis=-1)
                 dets_recovered = [_new_track(b, s, c) for b, s, c in zip(del_boxes, del_conf[mask], del_cls[mask])]
@@ -552,7 +564,7 @@ class TRACKTRACK:
                 leftover = [leftover[i] for i in lost_unmatched]
 
         # TAI: spawn new tracks from leftover detections that survive NMS against existing tracks.
-        active = [track for track in self.tracked_stracks if track.state == TrackState.Tracked] + activated
+        active = activated + refind
         for det, ok in zip(leftover, _track_aware_nms(active, leftover, self.tai_thr, self.new_track_thresh)):
             if ok:
                 det.activate(self.kalman_filter, self.frame_id)
@@ -570,11 +582,12 @@ class TRACKTRACK:
         )
 
     def reset(self) -> None:
-        """Clear all tracker state including GMC warp history and the global ID counter."""
+        """Clear all tracker state including GMC warp history and the track ID counter."""
         self.tracked_stracks = []
         self.lost_stracks = []
         self.removed_stracks = []
+        self.removed_stracks_frame = []
         self.frame_id = 0
         self.kalman_filter = KalmanFilterXYWH()
-        TTSTrack.reset_id()
+        self._ids = iter(range(1, sys.maxsize))
         self.gmc.reset_params()

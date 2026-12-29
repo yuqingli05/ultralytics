@@ -16,9 +16,8 @@ class ObjectBlurrer(BaseSolution):
     boxes. The blurred areas are updated directly in the input image, allowing for privacy preservation or other effects.
 
     Attributes:
-        blur_ratio (int): The intensity of the blur effect applied to detected objects (higher values create more blur).
-        iou (float): Intersection over Union threshold for object detection.
-        conf (float): Confidence threshold for object detection.
+        blur_ratio (int): Blur kernel size in pixels, derived as `int(blur_ratio * 100)` (higher values create more
+            blur).
 
     Methods:
         process: Apply a blurring effect to detected objects in the input image.
@@ -37,8 +36,9 @@ class ObjectBlurrer(BaseSolution):
 
         Args:
             **kwargs (Any): Keyword arguments passed to the parent class and for configuration including:
-                - blur_ratio (float): Intensity of the blur effect (0.1-1.0, default=0.5).
+                - blur_ratio (float): Intensity of the blur effect, default 0.5. Values below 0.1 reset to 0.5.
         """
+        kwargs.setdefault("tracker", None)  # use every per-frame detection unless a tracker is requested
         super().__init__(**kwargs)
         blur_ratio = self.CFG["blur_ratio"]
         if blur_ratio < 0.1:
@@ -56,9 +56,9 @@ class ObjectBlurrer(BaseSolution):
             im0 (np.ndarray): The input image containing detected objects.
 
         Returns:
-            (SolutionResults): Object containing the processed image and number of tracked objects.
+            (SolutionResults): Object containing the processed image and number of detected objects.
                 - plot_im (np.ndarray): The annotated output image with blurred objects.
-                - total_tracks (int): The total number of tracked objects in the frame.
+                - total_tracks (int): The total number of detected objects in the frame.
 
         Examples:
             >>> blurrer = ObjectBlurrer()
@@ -70,16 +70,16 @@ class ObjectBlurrer(BaseSolution):
         annotator = SolutionAnnotator(im0, self.line_width)
 
         # Iterate over bounding boxes and classes
-        h, w = im0.shape[:2]
+        h, w = annotator.im.shape[:2]
         for box, cls, conf in zip(self.boxes, self.clss, self.confs):
             x0, y0, x1, y1 = map(int, self.get_enclosing_box(box))
             x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)  # clip OBB corners to image bounds
             if x0 >= x1 or y0 >= y1:  # box fully outside the frame clips to an empty ROI, cv2.blur would assert
                 continue
             # Crop and blur the detected object
-            blur_obj = cv2.blur(im0[y0:y1, x0:x1], (self.blur_ratio, self.blur_ratio))
-            # Update the blurred area in the original image
-            im0[y0:y1, x0:x1] = blur_obj
+            blur_obj = cv2.blur(annotator.im[y0:y1, x0:x1], (self.blur_ratio, self.blur_ratio))
+            # Update the blurred area in the annotator buffer
+            annotator.im[y0:y1, x0:x1] = blur_obj
             annotator.box_label(
                 box, label=self.adjust_box_label(cls, conf), color=colors(cls, True)
             )  # Annotate bounding box
@@ -88,4 +88,4 @@ class ObjectBlurrer(BaseSolution):
         self.display_output(plot_im)  # Display the output using the base class function
 
         # Return a SolutionResults
-        return SolutionResults(plot_im=plot_im, total_tracks=len(self.track_ids))
+        return SolutionResults(plot_im=plot_im, total_tracks=len(self.boxes))

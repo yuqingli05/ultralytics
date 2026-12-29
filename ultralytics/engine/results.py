@@ -1,12 +1,13 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 """
-Ultralytics Results, Boxes, Masks, SemanticMask, Keypoints, Probs, and OBB classes for handling inference results.
+Ultralytics Results, Boxes, Masks, SemanticMask, DepthMap, Probs, Keypoints, and OBB classes for inference results.
 
 Usage: See https://docs.ultralytics.com/modes/predict
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from copy import deepcopy
 from functools import cached_property
 from pathlib import Path
@@ -16,7 +17,12 @@ import numpy as np
 import torch
 
 from ultralytics.utils import LOGGER, DataExportMixin, SimpleClass, ops
-from ultralytics.utils.plotting import Annotator, colors, save_one_box
+from ultralytics.utils.plotting import FONT, Annotator, colors, save_one_box
+
+
+def _index(data, idx):
+    """Keep torch masks boolean when indexing NumPy arrays, which read a one-element tensor as an integer."""
+    return data[idx.cpu().numpy() if isinstance(data, np.ndarray) and isinstance(idx, torch.Tensor) else idx]
 
 
 class BaseTensor(SimpleClass):
@@ -72,6 +78,10 @@ class BaseTensor(SimpleClass):
         """
         return self.data.shape
 
+    def _convert(self, fn):
+        """Return a copy of this object with `fn` applied to its data."""
+        return self.__class__(fn(self.data), self.orig_shape)
+
     def cpu(self):
         """Return a copy of the tensor stored in CPU memory.
 
@@ -87,7 +97,7 @@ class BaseTensor(SimpleClass):
             >>> cpu_tensor.data.device
             device(type='cpu')
         """
-        return self if isinstance(self.data, np.ndarray) else self.__class__(self.data.cpu(), self.orig_shape)
+        return self._convert(lambda x: x if isinstance(x, np.ndarray) else x.cpu())
 
     def numpy(self):
         """Return a copy of this object with its data converted to a NumPy array.
@@ -103,7 +113,7 @@ class BaseTensor(SimpleClass):
             >>> print(type(numpy_tensor.data))
             <class 'numpy.ndarray'>
         """
-        return self if isinstance(self.data, np.ndarray) else self.__class__(self.data.numpy(), self.orig_shape)
+        return self._convert(lambda x: x if isinstance(x, np.ndarray) else x.cpu().numpy())
 
     def cuda(self):
         """Move the tensor to GPU memory.
@@ -120,7 +130,7 @@ class BaseTensor(SimpleClass):
             >>> print(gpu_tensor.data.device)
             cuda:0
         """
-        return self.__class__(torch.as_tensor(self.data).cuda(), self.orig_shape)
+        return self._convert(lambda x: torch.as_tensor(x).cuda())
 
     def to(self, *args, **kwargs):
         """Return a copy of the tensor with the specified device and dtype.
@@ -137,7 +147,7 @@ class BaseTensor(SimpleClass):
             >>> cuda_tensor = base_tensor.to("cuda")
             >>> float16_tensor = base_tensor.to(dtype=torch.float16)
         """
-        return self.__class__(torch.as_tensor(self.data).to(*args, **kwargs), self.orig_shape)
+        return self._convert(lambda x: torch.as_tensor(x).to(*args, **kwargs))
 
     def __len__(self) -> int:
         """Return the length of the underlying data tensor.
@@ -169,7 +179,7 @@ class BaseTensor(SimpleClass):
             >>> print(result.data)
             tensor([1, 2, 3])
         """
-        return self.__class__(self.data[idx], self.orig_shape)
+        return self.__class__(_index(self.data, idx), self.orig_shape)
 
 
 class _DenseResultTensor(BaseTensor):
@@ -181,8 +191,7 @@ class _DenseResultTensor(BaseTensor):
 
     def __getitem__(self, idx):
         """Return the intact map for any index selecting the one result, or an emptied map for an empty selection."""
-        idx = idx.cpu().numpy() if isinstance(idx, torch.Tensor) else idx  # NumPy reads a raw bool tensor as an int
-        empty = np.size(np.arange(len(self))[idx]) == 0  # bounds-checks idx of any type against the logical length
+        empty = np.size(_index(np.arange(len(self)), idx)) == 0  # bounds-check against the logical length
         return self.__class__(self.data[:0] if empty else self.data, self.orig_shape)
 
 
@@ -210,10 +219,12 @@ class Results(SimpleClass, DataExportMixin):
         probs (Probs | None): Classification probabilities.
         keypoints (Keypoints | None): Detected keypoints.
         obb (OBB | None): Oriented bounding boxes.
+        texts (list[dict] | None): Per-word OCR records with text, confidence, polygon, line, and detection index.
         semantic_mask (SemanticMask | None): Semantic segmentation class map.
         depth (DepthMap | None): Per-pixel depth map.
         speed (dict): Dictionary containing inference speed information.
         names (dict): Dictionary mapping class indices to class names.
+        colors (list[tuple] | None): Model class colors as RGB tuples indexed by class id, overriding the palette.
         path (str): Path to the input image file.
         save_dir (str | None): Directory to save results.
 
@@ -231,7 +242,7 @@ class Results(SimpleClass, DataExportMixin):
         save_txt: Save detection results to a text file.
         save_crop: Save cropped detection images to specified directory.
         summary: Convert inference results to a summarized dictionary.
-        to_df: Convert detection results to a Polars DataFrame.
+        to_df: Return detection results as a built-in table.
         to_json: Convert detection results to JSON format.
         to_csv: Convert detection results to a CSV format.
 
@@ -257,6 +268,7 @@ class Results(SimpleClass, DataExportMixin):
         speed: dict[str, float] | None = None,
         semantic_mask: torch.Tensor | None = None,
         depth: torch.Tensor | None = None,
+        texts: list[dict[str, Any]] | None = None,
     ) -> None:
         """Initialize the Results class for storing and manipulating inference results.
 
@@ -267,11 +279,13 @@ class Results(SimpleClass, DataExportMixin):
             boxes (torch.Tensor | None): A 2D tensor of bounding box coordinates for each detection.
             masks (torch.Tensor | None): A 3D tensor of detection masks, where each mask is a binary image.
             probs (torch.Tensor | None): A 1D tensor of probabilities of each class for classification task.
-            keypoints (torch.Tensor | None): A 2D tensor of keypoint coordinates for each detection.
+            keypoints (torch.Tensor | None): A 3D tensor of keypoints for each detection with shape (N, K, 2) or (N, K,
+                3).
             obb (torch.Tensor | None): A 2D tensor of oriented bounding box coordinates for each detection.
+            speed (dict | None): A dictionary containing preprocess, inference, and postprocess speeds (ms/image).
             semantic_mask (torch.Tensor | None): A 2D tensor of class IDs for semantic segmentation results.
             depth (torch.Tensor | None): A 2D float tensor of per-pixel depth values (H, W).
-            speed (dict | None): A dictionary containing preprocess, inference, and postprocess speeds (ms/image).
+            texts (list[dict[str, Any]] | None): Ordered OCR word records with text, confidence, line, and polygon.
 
         Notes:
             For the default pose model, keypoint indices for human body pose estimation are:
@@ -289,11 +303,48 @@ class Results(SimpleClass, DataExportMixin):
         self.obb = OBB(obb, self.orig_shape) if obb is not None else None
         self.semantic_mask = SemanticMask(semantic_mask, self.orig_shape) if semantic_mask is not None else None
         self.depth = DepthMap(depth, self.orig_shape) if depth is not None else None
+        self.texts = texts
         self.speed = speed if speed is not None else {"preprocess": None, "inference": None, "postprocess": None}
         self.names = names
+        self.colors = None
         self.path = path
         self.save_dir = None
         self._keys = "boxes", "masks", "probs", "keypoints", "obb", "semantic_mask", "depth"
+
+    @classmethod
+    def merge_tiles(
+        cls, results: list, windows: list[tuple], orig_img: np.ndarray, iou: float, agnostic: bool, max_det: int
+    ):
+        """Restore one source image from tile results using the shared task-output merge."""
+        predictions = []
+        rotated = results[0].obb is not None
+        for result in results:
+            pred = {
+                k: getattr(v, "local", None) or v.data for k in result._keys if (v := getattr(result, k)) is not None
+            }
+            if hasattr(result, "feats"):
+                pred["feats"] = result.feats
+            boxes = pred.pop("obb" if rotated else "boxes", None)
+            if boxes is not None:
+                n = 5 if rotated else 4
+                pred.update(bboxes=boxes[:, :n], conf=boxes[:, n], cls=boxes[:, n + 1])
+            predictions.append(pred)
+        pred = ops.merge_tiles(predictions, windows, orig_img.shape[:2], iou, agnostic, max_det)
+        if "bboxes" in pred:
+            pred["obb" if rotated else "boxes"] = torch.cat(
+                (pred.pop("bboxes"), pred.pop("conf")[:, None], pred.pop("cls")[:, None]), 1
+            )
+        feats = pred.pop("feats", None)
+        result = cls(orig_img, path=results[0].path, names=results[0].names, **pred)
+        if feats is not None:
+            result.feats = feats
+        if hasattr(results[0], "_loose"):
+            alternatives, thresholds = zip(*(r._loose for r in results))
+            result._loose = (
+                cls.merge_tiles(alternatives, windows, orig_img, thresholds[0], agnostic, max_det),
+                thresholds[0],
+            )
+        return result
 
     def __getitem__(self, idx):
         """Return a Results object for a specific index of inference results.
@@ -341,8 +392,8 @@ class Results(SimpleClass, DataExportMixin):
     ):
         """Update the Results object with new detection data.
 
-        This method allows updating the boxes, masks, keypoints, probabilities, and oriented bounding boxes (OBB) of
-        the Results object. It ensures that boxes are clipped to the original image shape.
+        This method allows updating the boxes, masks, keypoints, probabilities, oriented bounding boxes (OBB), semantic
+        masks, and depth maps of the Results object. It ensures that boxes are clipped to the original image shape.
 
         Args:
             boxes (torch.Tensor | None): A tensor of shape (N, 6) containing bounding box coordinates and confidence
@@ -395,6 +446,16 @@ class Results(SimpleClass, DataExportMixin):
             ...     result_cpu = result.cpu()
         """
         r = self.new()
+        if self.texts is not None:
+            if fn == "__getitem__" and self.obb is not None:
+                remap = {int(old): i for i, old in enumerate(np.atleast_1d(_index(np.arange(len(self.obb)), args[0])))}
+                r.texts = [
+                    {**t, "detection_index": remap[t["detection_index"]]}
+                    for t in self.texts
+                    if t["detection_index"] in remap
+                ]
+            elif fn != "__getitem__":
+                r.texts = self.texts
         for k in self._keys:
             v = getattr(self, k)
             if v is None:
@@ -405,8 +466,9 @@ class Results(SimpleClass, DataExportMixin):
     def cpu(self):
         """Return a copy of the Results object with all its tensors moved to CPU memory.
 
-        This method creates a new Results object with all tensor attributes (boxes, masks, probs, keypoints, obb)
-        transferred to CPU memory. It's useful for moving data from GPU to CPU for further processing or saving.
+        This method creates a new Results object with all tensor attributes (boxes, masks, probs, keypoints, obb,
+        semantic_mask, depth) transferred to CPU memory. It's useful for moving data from GPU to CPU for further
+        processing or saving.
 
         Returns:
             (Results): A new Results object with all tensor attributes on CPU memory.
@@ -414,7 +476,7 @@ class Results(SimpleClass, DataExportMixin):
         Examples:
             >>> results = model("path/to/image.jpg")  # Perform inference
             >>> cpu_result = results[0].cpu()  # Move the first result to CPU
-            >>> print(cpu_result.boxes.device)  # Output: cpu
+            >>> print(cpu_result.boxes.data.device)  # Output: cpu
         """
         return self._apply("cpu")
 
@@ -479,15 +541,15 @@ class Results(SimpleClass, DataExportMixin):
             >>> new_result = results[0].new()
         """
         result = Results(orig_img=self.orig_img, path=self.path, names=self.names, speed=self.speed)
-        result.save_dir = self.save_dir
+        result.save_dir, result.colors = self.save_dir, self.colors
         return result
 
     def plot(
         self,
         conf: bool = True,
-        line_width: float | None = None,
+        line_width: int | None = None,
         font_size: float | None = None,
-        font: str = "Arial.ttf",
+        font: str = FONT,
         pil: bool = False,
         img: np.ndarray | torch.Tensor | None = None,
         kpt_radius: int = 5,
@@ -506,7 +568,7 @@ class Results(SimpleClass, DataExportMixin):
 
         Args:
             conf (bool): Whether to plot detection confidence scores.
-            line_width (float | None): Line width of bounding boxes. If None, scaled to image size.
+            line_width (int | None): Line width of bounding boxes. If None, scaled to image size.
             font_size (float | None): Font size for text. If None, scaled to image size.
             font (str): Font to use for text.
             pil (bool): Whether to return the image as a PIL Image.
@@ -550,12 +612,16 @@ class Results(SimpleClass, DataExportMixin):
             font_size,
             font,
             pil or (pred_probs is not None and show_probs),  # Classify tasks default to pil=True
-            example=names,
+            example="".join(t["text"] for t in self.texts) if self.texts else names,
         )
 
         # Plot Segment results
         if pred_masks and show_masks:
-            pred_mask_data = torch.as_tensor(pred_masks.data)  # no-op for torch, converts a numpy() result
+            pred_mask_data = (  # box-local masks blend inside their boxes
+                list(pred_masks.crops(annotator.im.shape[:2]))
+                if hasattr(pred_masks, "local")
+                else torch.as_tensor(pred_masks.data)  # as_tensor converts a numpy() result
+            )
             idx = (
                 pred_boxes.id
                 if pred_boxes and pred_boxes.is_track and color_mode == "instance"
@@ -563,34 +629,36 @@ class Results(SimpleClass, DataExportMixin):
                 if pred_boxes and color_mode == "class"
                 else reversed(range(len(pred_masks)))
             )
-            annotator.masks(pred_mask_data, colors=[colors(x, True) for x in idx])
+            custom = self.colors if pred_boxes and color_mode == "class" else None
+            annotator.masks(pred_mask_data, colors=[colors(x, True, custom) for x in idx])
 
+        ids = pred_boxes.id.tolist()[::-1] if pred_boxes and pred_boxes.is_track else None  # drawn newest first
+
+        # Plot OCR results
+        if self.texts is not None and show_boxes:
+            for t in self.texts:
+                label = (
+                    (f"{t['text']} {t['confidence']:.2f}" if conf else t["text"])
+                    if labels
+                    else (f"{t['confidence']:.2f}" if conf else None)
+                )
+                annotator.box_label(t["polygon"], label, color=(0, 255, 0), txt_color=(0, 0, 0))
         # Plot Detect results
-        if pred_boxes is not None and show_boxes:
-            for i, d in enumerate(reversed(pred_boxes)):
-                c = int(d.cls.item())  # .item() works for torch and numpy alike; int()/float() need 0-d since numpy 2.4
-                d_conf, id = float(d.conf.item()) if conf else None, int(d.id.item()) if d.is_track else None
+        elif pred_boxes is not None and show_boxes:
+            coords = (pred_boxes.xyxyxyxy if is_obb else pred_boxes.xyxy).tolist()[::-1]
+            classes, confs = pred_boxes.cls.tolist()[::-1], pred_boxes.conf.tolist()[::-1]
+            for i, box in enumerate(coords):
+                c, d_conf, id = int(classes[i]), confs[i], int(ids[i]) if ids is not None else None
                 name = ("" if id is None else f"id:{id} ") + names[c]
                 label = (f"{name} {d_conf:.2f}" if conf else name) if labels else (f"{d_conf:.2f}" if conf else None)
-                box = d.xyxyxyxy.squeeze() if is_obb else d.xyxy.squeeze()
-                annotator.box_label(
-                    box,
-                    label,
-                    color=colors(
-                        c
-                        if color_mode == "class"
-                        else id
-                        if id is not None
-                        else i
-                        if color_mode == "instance"
-                        else None,
-                        True,
-                    ),
-                )
+                color = colors(c, True, self.colors) if color_mode == "class" else colors(i if id is None else id, True)
+                annotator.box_label(box, label, color=color)
 
         # Plot Classify results
         if pred_probs is not None and show_probs:
-            text = "\n".join(f"{names[j] if names else j} {pred_probs.data[j]:.2f}" for j in pred_probs.top5)
+            text = "\n".join(
+                f"{names[j] if names else j} {c:.2f}" for j, c in zip(pred_probs.top5, pred_probs.top5conf.tolist())
+            )
             x = round(self.orig_shape[0] * 0.03)
             annotator.text([x, x], text, txt_color=txt_color, box_color=(64, 64, 64, 128))  # RGBA box
 
@@ -599,7 +667,8 @@ class Results(SimpleClass, DataExportMixin):
             sem_mask = self.semantic_mask.data
             if isinstance(sem_mask, torch.Tensor):
                 sem_mask = sem_mask.cpu().numpy()
-            annotator.semantic_mask(sem_mask, alpha=0.5)
+            sem_mask = np.where(sem_mask == 1, 0, 255) if len(names) == 1 else sem_mask
+            annotator.semantic_mask(sem_mask, alpha=0.5, custom=self.colors)
 
         # Plot Depth results — blend colorized depth heatmap over the image
         if self.depth and show_masks:
@@ -612,10 +681,9 @@ class Results(SimpleClass, DataExportMixin):
             for i, k in enumerate(reversed(self.keypoints.cpu().numpy().data)):  # one host transfer, no per-kpt syncs
                 annotator.kpts(
                     k,
-                    self.orig_shape,
                     radius=kpt_radius,
                     kpt_line=kpt_line,
-                    kpt_color=colors(i, True) if color_mode == "instance" else None,
+                    kpt_color=colors(ids[i] if ids else i, True) if color_mode == "instance" else None,
                 )
 
         # Show results
@@ -624,7 +692,7 @@ class Results(SimpleClass, DataExportMixin):
 
         # Save results
         if save:
-            annotator.save(filename or f"results_{Path(self.path).name}")
+            annotator.save(filename or f"results_{Path(self.path or 'image').stem}.jpg")
 
         return annotator.result(pil)
 
@@ -671,9 +739,7 @@ class Results(SimpleClass, DataExportMixin):
             >>> # Directory will be created automatically if it does not exist
             >>> result.save("path/to/annotated_image.jpg")
         """
-        if not filename:
-            filename = f"results_{Path(self.path).name}"
-        Path(filename).absolute().parent.mkdir(parents=True, exist_ok=True)
+        filename = filename or f"results_{Path(self.path or 'image').stem}.jpg"
         self.plot(*args, save=True, filename=filename, **kwargs)
         return filename
 
@@ -703,16 +769,27 @@ class Results(SimpleClass, DataExportMixin):
         if len(self) == 0:
             return "" if self.probs is not None else "(no detections), "
         if self.probs is not None:
-            return f"{', '.join(f'{self.names[j]} {self.probs.data[j]:.2f}' for j in self.probs.top5)}, "
+            return f"{', '.join(f'{self.names[j]} {c:.2f}' for j, c in zip(self.probs.top5, self.probs.top5conf.tolist()))}, "
         if boxes:
-            counts = torch.as_tensor(boxes.cls, dtype=torch.int64).bincount()  # no-op for torch, converts numpy()
-            return "".join(f"{n} {self.names[i]}{'s' * (n > 1)}, " for i, n in enumerate(counts) if n > 0)
+            counts = torch.as_tensor(boxes.cpu().cls, dtype=torch.int64).bincount()  # count on host, no GPU kernels
+            return "".join(f"{n} {self.names[i]}{'s' * (n > 1)}, " for i, n in enumerate(counts.tolist()) if n > 0)
         if self.depth is not None:
-            d = self.depth.data
-            d = d[d > 0]
-            return f"depth {float(d.min()):.2f}-{float(d.max()):.2f}m, " if len(d) else "depth (no valid pixels), "
-        if self.semantic_mask is not None:
-            return ""
+            d = self.depth.data.reshape(-1)
+            for _ in range(2):
+                if not len(d):
+                    break
+                lo, hi = (
+                    torch.stack((d.min(), d.max())).tolist()
+                    if isinstance(d, torch.Tensor)
+                    else (float(d.min()), float(d.max()))
+                )
+                if lo > 0 and hi > 0:
+                    return f"depth {lo:.2f}-{hi:.2f}m, "
+                if hi <= 0:
+                    break
+                d = d[d > 0]
+            return "depth (no valid pixels), "
+        return ""
 
     def save_txt(self, txt_file: str | Path, save_conf: bool = False) -> str:
         """Save detection results to a text file.
@@ -741,10 +818,11 @@ class Results(SimpleClass, DataExportMixin):
             - The function will create the output directory if it does not exist.
             - If save_conf is False, the confidence scores will be excluded from the output.
             - Existing contents of the file will not be overwritten; new results will be appended.
-            - This method does not support Semantic Segmentation tasks.
+            - This method does not support Semantic Segmentation or Depth tasks.
         """
-        if self.semantic_mask is not None:
-            LOGGER.warning("Semantic Segmentation task does not support `save_txt`.")
+        if self.semantic_mask is not None or self.depth is not None:
+            task = "Semantic Segmentation" if self.semantic_mask is not None else "Depth"
+            LOGGER.warning(f"{task} task does not support `save_txt`.")
             return str(txt_file)
         is_obb = self.obb is not None
         boxes = self.obb if is_obb else self.boxes
@@ -754,25 +832,30 @@ class Results(SimpleClass, DataExportMixin):
         texts = []
         if probs is not None:
             # Classify
-            [texts.append(f"{probs.data[j]:.2f} {self.names[j]}") for j in probs.top5]
+            texts.extend(f"{c:.2f} {self.names[j]}" for j, c in zip(probs.top5, probs.top5conf.tolist()))
         elif boxes:
             # Detect/segment/pose
             boxes = boxes.cpu()  # one host transfer avoids per-box GPU syncs in the loop below
-            kpts = kpts.cpu() if kpts is not None else None
+            coords = (boxes.xyxyxyxyn if is_obb else boxes.xywhn).reshape(len(boxes), -1).tolist()
+            if kpts is not None:
+                kpts = kpts.cpu()
+                keypoints = kpts.xyn
+                if kpts.has_visible:
+                    keypoints = torch.cat((torch.as_tensor(keypoints), torch.as_tensor(kpts.conf)[..., None]), 2)
+                keypoints = keypoints.reshape(len(kpts), -1).tolist()
             segments = masks.xyn if masks else None
-            for j, d in enumerate(boxes):
-                c, conf, id = int(d.cls.item()), float(d.conf.item()), int(d.id.item()) if d.is_track else None
-                line = (c, *(d.xyxyxyxyn.reshape(-1) if is_obb else d.xywhn.reshape(-1)))
+            classes, confs = boxes.cls.tolist(), boxes.conf.tolist()
+            ids = boxes.id.tolist() if boxes.is_track else None
+            for j in range(len(coords)):
+                c, conf, id = int(classes[j]), confs[j], int(ids[j]) if ids is not None else None
+                line = (c, *coords[j])
                 if segments is not None:
                     seg = segments[j]
                     if len(seg) < 3:  # fewer than 3 points is not a polygon, and writes a row no loader accepts
                         continue
-                    line = (c, *seg.copy().reshape(-1))  # reversed mask.xyn, (n,2) to (n*2)
+                    line = (c, *seg.reshape(-1))  # mask.xyn is (n, 2); flatten to match the other row formats
                 if kpts is not None:
-                    kpt = kpts[j].xyn
-                    if kpts[j].has_visible:
-                        kpt = torch.cat((torch.as_tensor(kpt), torch.as_tensor(kpts[j].conf)[..., None]), 2)
-                    line += (*kpt.reshape(-1).tolist(),)
+                    line += (*keypoints[j],)
                 line += (conf,) * save_conf + (() if id is None else (id,))
                 texts.append(("%g " * len(line)).rstrip() % line)
 
@@ -799,28 +882,31 @@ class Results(SimpleClass, DataExportMixin):
             ...     result.save_crop(save_dir="path/to/crops", file_name="detection")
 
         Notes:
-            - This method does not support Classify, Oriented Bounding Box (OBB), or Semantic Segmentation tasks.
+            - This method does not support Semantic Segmentation, Depth, or Classify tasks.
             - Crops are saved as 'save_dir/class_name/file_name.jpg'.
+            - OBB crops follow the box rotation and fill areas outside the source image with black.
             - The method will create necessary subdirectories if they don't exist.
-            - Original image is copied before cropping to avoid modifying the original.
+            - The original image is not modified.
         """
-        if self.probs is not None:
-            LOGGER.warning("Classify task does not support `save_crop`.")
-            return
-        if self.obb is not None:
-            LOGGER.warning("OBB task does not support `save_crop`.")
-            return
-        if self.semantic_mask is not None:
-            LOGGER.warning("Semantic Segmentation task does not support `save_crop`.")
-            return
-        if self.depth is not None:
-            LOGGER.warning("Depth task does not support `save_crop`.")
-            return
-        for d in self.boxes.cpu():  # one host transfer avoids per-box GPU syncs in the loop below
+        for attr, task in (
+            (self.probs, "Classify"),
+            (self.semantic_mask, "Semantic Segmentation"),
+            (self.depth, "Depth"),
+        ):
+            if attr is not None:
+                LOGGER.warning(f"{task} task does not support `save_crop`.")
+                return
+        from ultralytics.data.utils import IMG_FORMATS, PDF_FORMATS, VID_FORMATS  # scope for faster import
+
+        name = Path(file_name)
+        if name.suffix[1:].lower() in IMG_FORMATS | VID_FORMATS | PDF_FORMATS:  # keep other dotted names whole
+            name = name.with_suffix("")
+        boxes = self.obb if self.obb is not None else self.boxes
+        for d in boxes.cpu() if boxes is not None else []:  # one host transfer avoids per-box GPU syncs
             save_one_box(
-                d.xyxy,
-                self.orig_img.copy(),
-                file=Path(save_dir) / self.names[int(d.cls.item())] / Path(file_name).with_suffix(".jpg"),
+                d.xyxyxyxy if self.obb is not None else d.xyxy,
+                self.orig_img,
+                file=Path(save_dir) / self.names[int(d.cls.item())] / f"{name}.jpg",
                 BGR=True,
             )
 
@@ -830,7 +916,8 @@ class Results(SimpleClass, DataExportMixin):
         This method creates a list of detection dictionaries, each containing information about a single detection or
         classification result. For classification tasks, it returns the top 5 classes and their
         confidences. For detection tasks, it includes class information, bounding box coordinates, and
-        optionally mask segments and keypoints.
+        optionally mask segments and keypoints. For semantic segmentation, it returns the per-class pixel ratio. Depth
+        estimation, and any result with neither boxes nor oriented boxes, returns an empty list.
 
         Args:
             normalize (bool): Whether to normalize bounding box coordinates by image dimensions.
@@ -849,6 +936,18 @@ class Results(SimpleClass, DataExportMixin):
         """
         # Create list of detection dictionaries
         results = []
+        if self.texts is not None:
+            h, w = self.orig_shape if normalize else (1, 1)
+            return [
+                {
+                    "text": t["text"],
+                    "line": t["line"],
+                    "confidence": round(t["confidence"], decimals),
+                    "detection_confidence": round(t["detection_confidence"], decimals),
+                    "polygon": [[round(x / w, decimals), round(y / h, decimals)] for x, y in t["polygon"]],
+                }
+                for t in self.texts
+            ]
         if self.probs is not None:
             # Return top 5 classification results
             for class_id, conf in zip(self.probs.top5, self.probs.top5conf.tolist()):
@@ -885,42 +984,39 @@ class Results(SimpleClass, DataExportMixin):
                 )
             return results
 
-        if self.depth is not None:
-            # Depth is a dense per-pixel map, not a per-instance result; excluded from summary.
-            return results
-
         is_obb = self.obb is not None
         data = self.obb if is_obb else self.boxes
-        if data:
-            data = data.cpu()  # one host transfer avoids per-row GPU syncs in the loop below
+        if not data:  # depth maps and results without boxes have no per-instance rows
+            return results
+        data = data.cpu()  # one host transfer, then Python lists so the loop below builds no per-row objects
+        coords = (data.xyxyxyxy if is_obb else data.xyxy).reshape(len(data), -1, 2).tolist()
+        classes, confs = data.cls.tolist(), data.conf.tolist()
+        ids = data.id.tolist() if data.is_track else None
         kpts = self.keypoints
         if kpts is not None:
-            kpts = kpts.cpu()  # ditto for the per-row keypoints sync below
+            kpts = kpts.numpy().data  # (N, K, 2 or 3)
         h, w = self.orig_shape if normalize else (1, 1)
-        for i, row in enumerate(data):  # xyxy, track_id if tracking, conf, class_id
-            class_id, conf = int(row.cls.item()), round(row.conf.item(), decimals)
-            box = (row.xyxyxyxy if is_obb else row.xyxy).squeeze().reshape(-1, 2).tolist()
+        for i, box in enumerate(coords):
+            class_id, conf = int(classes[i]), round(confs[i], decimals)
             xy = {}
             for j, b in enumerate(box):
                 xy[f"x{j + 1}"] = round(b[0] / w, decimals)
                 xy[f"y{j + 1}"] = round(b[1] / h, decimals)
             result = {"name": self.names[class_id], "class": class_id, "confidence": conf, "box": xy}
-            if data.is_track:
-                result["track_id"] = int(row.id.item())  # track ID
+            if ids is not None:
+                result["track_id"] = int(ids[i])  # track ID
             if self.masks:
                 result["segments"] = {
                     "x": (self.masks.xy[i][:, 0] / w).astype(float).round(decimals).tolist(),
                     "y": (self.masks.xy[i][:, 1] / h).astype(float).round(decimals).tolist(),
                 }
             if kpts is not None:
-                kpt = kpts[i]
-                k = kpt.data[0]
-                k = k.cpu().numpy() if isinstance(k, torch.Tensor) else k
+                k = kpts[i]
                 result["keypoints"] = {
                     "x": (k[:, 0] / w).astype(float).round(decimals).tolist(),
                     "y": (k[:, 1] / h).astype(float).round(decimals).tolist(),
                 }
-                if kpt.has_visible:
+                if k.shape[-1] == 3:
                     result["keypoints"]["visible"] = k[:, 2].astype(float).round(decimals).tolist()
             results.append(result)
 
@@ -1090,8 +1186,8 @@ class Boxes(BaseTensor):
             tensor([[0.1562, 0.1042, 0.4688, 0.8333]])
         """
         xyxy = self.xyxy.clone() if isinstance(self.xyxy, torch.Tensor) else np.copy(self.xyxy)
-        xyxy[..., [0, 2]] /= self.orig_shape[1]
-        xyxy[..., [1, 3]] /= self.orig_shape[0]
+        xyxy[..., 0:4:2] /= self.orig_shape[1]
+        xyxy[..., 1:4:2] /= self.orig_shape[0]
         return xyxy
 
     @cached_property
@@ -1113,8 +1209,8 @@ class Boxes(BaseTensor):
             tensor([[0.1953, 0.1562, 0.0781, 0.1042]])
         """
         xywh = ops.xyxy2xywh(self.xyxy)
-        xywh[..., [0, 2]] /= self.orig_shape[1]
-        xywh[..., [1, 3]] /= self.orig_shape[0]
+        xywh[..., 0:4:2] /= self.orig_shape[1]
+        xywh[..., 1:4:2] /= self.orig_shape[0]
         return xywh
 
 
@@ -1148,12 +1244,99 @@ class Masks(BaseTensor):
         """Initialize the Masks class with detection mask data and the original image shape.
 
         Args:
-            masks (torch.Tensor | np.ndarray): Detection masks with shape (num_masks, height, width).
+            masks (torch.Tensor | np.ndarray | tuple): Detection masks with shape (num_masks, height, width), or the
+                box-local (rois, masks, shape) of `ops.process_mask_local` with `shape` the (height, width) they span.
             orig_shape (tuple[int, int]): The original image shape as (height, width). Used for normalization.
         """
+        if isinstance(masks, tuple):  # stay box-local until `data` is read
+            self.local, self.orig_shape = masks, orig_shape
+            return
         if masks.ndim == 2:
             masks = masks[None, :]
         super().__init__(masks, orig_shape)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return the (num_masks, height, width) shape without pasting box-local masks into their frame."""
+        return torch.Size((len(self), *self.local[2])) if hasattr(self, "local") else super().shape
+
+    @cached_property
+    def data(self) -> torch.Tensor | np.ndarray:
+        """Return the dense (num_masks, height, width) masks, pasting box-local masks into their frame on first use."""
+        rois, masks, shape = self.local
+        size, m = (len(rois), *shape), masks[0]
+        data = np.zeros(size, m.dtype) if isinstance(m, np.ndarray) else m.new_zeros(size)  # the masks' converted dtype
+        for d, ((x1, y1, x2, y2), m) in zip(data, self.crops()):
+            d[y1:y2, x1:x2] = m
+        return data
+
+    def _convert(self, fn):
+        """Return a copy of the masks with `fn` applied to their data, keeping box-local masks box-local."""
+        if not hasattr(self, "local"):
+            return super()._convert(fn)
+        rois, masks, shape = self.local
+        masks = [fn(m) for m in masks]  # box pixels stay int64 through `to(dtype)`, on the masks' device
+        rois = fn(rois) if isinstance(masks[0], np.ndarray) else torch.as_tensor(rois, device=masks[0].device)
+        return Masks((rois, masks, shape), self.orig_shape)
+
+    def crops(self, shape: tuple[int, int] | None = None):
+        """Yield each mask as its (x1, y1, x2, y2) box and the (y2 - y1, x2 - x1) mask inside it, dense masks whole.
+
+        Args:
+            shape (tuple[int, int], optional): (height, width) of the image the masks' frame was letterboxed from. Masks
+                are resized to it as `ops.scale_masks` resizes them, inside their boxes.
+        """
+        if hasattr(self, "local"):
+            rois, masks, _ = self.local
+            crops = (((x1, y1, x2, y2), masks[b][r, : y2 - y1, : x2 - x1]) for x1, y1, x2, y2, b, r in rois.tolist())
+        else:
+            crops = (((0, 0, *m.shape[::-1]), m) for m in self.data)
+        if shape is None or tuple(shape) == tuple(self.shape[1:]):
+            yield from crops
+            return
+        top, left, ch, cw = ops.letterbox_span(self.shape[1:], shape)
+        lo, hi, frac = [], [], []  # mask pixels and weight bilinear interpolation samples per image column, then row
+        for n, c, pad in ((shape[1], cw, left), (shape[0], ch, top)):
+            f = ((torch.arange(n) + 0.5) * (c / n) - 0.5).clamp_(0, c - 1)
+            lo.append(f.long() + pad)
+            hi.append((f.long() + 1).clamp_(max=c - 1) + pad)
+            frac.append(f - f.long())
+        edges = [i.tolist() for i in (*hi, *lo)]  # the first image column and row sampling a box, then the last
+        for (x1, y1, x2, y2), m in crops:
+            m = torch.nn.functional.pad(torch.as_tensor(m)[None].float(), (1, 1, 1, 1))[0]  # zero outside the box
+            if lo[0].device != m.device:
+                lo, hi, frac = ([i.to(m.device) for i in x] for x in (lo, hi, frac))
+            X1, Y1, X2, Y2 = (bisect_left(e, v) for e, v in zip(edges, (x1, y1, x2, y2)))
+            if X1 >= X2 or Y1 >= Y2:  # no image pixel samples the box, and MPS cannot index with an empty tensor
+                yield (X1, Y1, X1, Y1), m.new_zeros((0, 0), dtype=torch.bool)
+                continue
+            X, Y = slice(X1, X2), slice(Y1, Y2)  # image pixels that sample the box
+            m = torch.lerp(m[:, lo[0][X] - x1 + 1], m[:, hi[0][X] - x1 + 1], frac[0][X])
+            m = torch.lerp(m[lo[1][Y] - y1 + 1], m[hi[1][Y] - y1 + 1], frac[1][Y, None])
+            yield (X1, Y1, X2, Y2), m > 0.5
+
+    def __str__(self) -> str:
+        """Return a description of the masks, without pasting box-local masks into their frame."""
+        if not hasattr(self, "local") or "data" in self.__dict__:
+            return super().__str__()
+        return f"{self.__module__}.Masks object with {len(self)} box-local masks of shape {tuple(self.shape)}"
+
+    def __len__(self) -> int:
+        """Return the number of masks."""
+        return len(self.local[0]) if hasattr(self, "local") else super().__len__()
+
+    def __getitem__(self, idx):
+        """Return a new Masks instance with the indexed masks, keeping box-local masks box-local."""
+        if not hasattr(self, "local"):
+            return super().__getitem__(idx)
+        rois, masks, shape = self.local
+        return Masks((_index(rois, idx).reshape(-1, 6), masks, shape), self.orig_shape)
+
+    def _segments(self) -> tuple[list[np.ndarray], tuple[int, int]]:
+        """Return each mask's outline in mask pixels with the (height, width) of the frame the masks span."""
+        crops = list(self.numpy().crops())  # numpy() moves each batch of masks once
+        segments = ops.masks2segments([m for _, m in crops])
+        return [s + np.float32(box[:2]) for s, (box, _) in zip(segments, crops)], self.shape[1:]
 
     @cached_property
     def xyn(self) -> list[np.ndarray]:
@@ -1173,10 +1356,8 @@ class Masks(BaseTensor):
             >>> normalized_coords = masks.xyn
             >>> print(normalized_coords[0])  # Normalized coordinates of the first mask
         """
-        return [
-            ops.scale_coords(self.data.shape[1:], x, self.orig_shape, normalize=True)
-            for x in ops.masks2segments(self.data)
-        ]
+        segments, shape = self._segments()
+        return [ops.scale_coords(shape, x, self.orig_shape, normalize=True) for x in segments]
 
     @cached_property
     def xy(self) -> list[np.ndarray]:
@@ -1196,10 +1377,8 @@ class Masks(BaseTensor):
             >>> print(len(xy_coords))  # Number of masks
             >>> print(xy_coords[0].shape)  # Shape of first mask's coordinates
         """
-        return [
-            ops.scale_coords(self.data.shape[1:], x, self.orig_shape, normalize=False)
-            for x in ops.masks2segments(self.data)
-        ]
+        segments, shape = self._segments()
+        return [ops.scale_coords(shape, x, self.orig_shape, normalize=False) for x in segments]
 
 
 class Keypoints(BaseTensor):
@@ -1266,7 +1445,7 @@ class Keypoints(BaseTensor):
 
         Notes:
             - The returned coordinates are in pixel units relative to the original image dimensions.
-            - This property uses LRU caching to improve performance on repeated access.
+            - This property is cached after first access to improve performance on repeated access.
         """
         return self.data[..., :2]
 
@@ -1296,8 +1475,7 @@ class Keypoints(BaseTensor):
 
         Returns:
             (torch.Tensor | np.ndarray | None): A tensor or array containing confidence scores for each keypoint if
-                available, otherwise None. Shape is (num_detections, num_keypoints) for batched data or (num_keypoints,)
-                for single detection.
+                available, otherwise None. Shape is (num_detections, num_keypoints).
 
         Examples:
             >>> keypoints = Keypoints(torch.rand(1, 17, 3), orig_shape=(640, 640))  # 1 detection, 17 keypoints
@@ -1445,7 +1623,7 @@ class OBB(BaseTensor):
         to: Return a copy of the OBB object with tensors on specified device and dtype.
 
     Examples:
-        >>> boxes = torch.tensor([[100, 50, 150, 100, 30, 0.9, 0]])  # xywhr, conf, cls
+        >>> boxes = torch.tensor([[100, 50, 150, 100, 0.5, 0.9, 0]])  # xywhr (rotation in radians), conf, cls
         >>> obb = OBB(boxes, orig_shape=(480, 640))
         >>> print(obb.xyxyxyxy)
         >>> print(obb.conf)
@@ -1616,10 +1794,7 @@ class OBB(BaseTensor):
             - The returned format is compatible with standard object detection metrics and visualization tools.
             - The property uses caching to improve performance for repeated access.
         """
-        x = self.xyxyxyxy[..., 0]
-        y = self.xyxyxyxy[..., 1]
-        return (
-            torch.stack([x.amin(1), y.amin(1), x.amax(1), y.amax(1)], -1)
-            if isinstance(x, torch.Tensor)
-            else np.stack([x.min(1), y.min(1), x.max(1), y.max(1)], -1)
-        )
+        c = self.xyxyxyxy
+        if isinstance(c, torch.Tensor):
+            return torch.cat((c.amin(1), c.amax(1)), -1) if len(c) else c.new_zeros(0, 4)  # PyTorch<1.9 safe
+        return np.concatenate((c.min(1), c.max(1)), -1)

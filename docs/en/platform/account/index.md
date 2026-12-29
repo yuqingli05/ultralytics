@@ -1,13 +1,14 @@
 ---
+title: "Ultralytics Platform Account and Workspace Settings"
 plans: [free, pro, enterprise]
 comments: true
-description: Manage your Ultralytics Platform account including API keys, billing, and user settings with security and GDPR compliance.
+description: "Manage your Ultralytics Platform account: profile settings, API keys, plans and billing, teams, activity, trash recovery, security, and GDPR export."
 keywords: Ultralytics Platform, account, settings, API keys, billing, security, GDPR
 ---
 
 # Account Management
 
-[Ultralytics Platform](https://platform.ultralytics.com) provides comprehensive account management for API keys, billing, teams, and user settings. Manage your account securely with GDPR-compliant data handling.
+Manage your [profile](settings.md), [team members](teams.md), and [billing](billing.md) in [Ultralytics Platform](https://platform.ultralytics.com). For scripts and remote training, [create an API key](api-keys.md) in the workspace you want to use.
 
 <p align="center">
   <br>
@@ -30,41 +31,42 @@ The Account section helps you:
 - **Collaborate** with team members using shared workspaces
 - **Monitor** account activity and audit events
 - **Recover** deleted items from Trash within 30 days
-- **Export** your data for GDPR compliance
+- **Export** your data for [GDPR compliance](settings.md#gdpr-compliance)
 
-![Ultralytics Platform Settings Page Profile Tab With Social Links](https://cdn.ul.run/i/c120c6006049504700c1ad82a6e8b11b.avif)<!-- screenshot -->
+![Ultralytics Platform Settings Profile Tab Display Name Bio Company Fields](https://cdn.ul.run/i/platform-settings-profile-tab-display-name-bio-company-fields.avif)
 
 ## Account Features
 
 | Feature      | Description                                                 |
 | ------------ | ----------------------------------------------------------- |
-| **Settings** | Profile, emails, social links, and data region              |
+| **Settings** | Profile, email, social links, and data region               |
 | **API Keys** | Generate AES-256-GCM encrypted keys for programmatic access |
 | **Plans**    | Free, Pro, and Enterprise plan comparison                   |
 | **Billing**  | Credits, payment methods, and transaction history           |
-| **Usage**    | Spend charts, usage events, and storage breakdown           |
-| **Teams**    | Members, roles, invites, and seat management                |
+| **Usage**    | Spend, requests, tokens, errors, and storage                |
+| **Team**     | Members, roles, invites, and seat management                |
 | **Trash**    | Recover deleted items within 30 days                        |
 | **Activity** | Event log with inbox, archive, search, and undo             |
 
 ## Settings Tabs
 
-Account management is organized into eight tabs within `Settings` (in order):
+Account management is organized into nine tabs within `Settings` (in order):
 
-| Tab            | Description                                                                               |
-| -------------- | ----------------------------------------------------------------------------------------- |
-| `Profile`      | Display name, bio, company, use case, emails, social links, data region, security         |
-| `API Keys`     | Create and manage API keys for remote training and programmatic access                    |
-| `Plans`        | Compare Free, Pro, and Enterprise plans                                                   |
-| `Billing`      | Credit balance, top-up, auto top-up, payment methods, billing address, transactions       |
-| `Usage`        | Spend over time, usage events, and storage breakdown for the active workspace             |
-| `Teams`        | Member list, roles, invites, seat allocation, and the permission matrix                   |
-| `Integrations` | Connect cloud or On Premise storage and compute, Slack notifications, and dataset imports |
-| `Trash`        | Soft-deleted projects, datasets, and models (30-day recovery)                             |
+| Tab            | Description                                                                                       |
+| -------------- | ------------------------------------------------------------------------------------------------- |
+| `Profile`      | Display name, bio, company, use case, email, social links, data region, connected accounts        |
+| `API Keys`     | Create and manage API keys for remote training and programmatic access                            |
+| `Plans`        | Compare Free, Pro, and Enterprise plans                                                           |
+| `Billing`      | Credit balance, top-ups, promo codes, payment methods, billing address, transactions              |
+| `Usage`        | Spend, requests, tokens, and errors by day, and storage for the active workspace                  |
+| `Referrals`    | Personal referral link and the $10 credit you and a referred friend each get once they top up $20 |
+| `Team`         | Member list, roles, add-ons, invites, and seat allocation                                         |
+| `Integrations` | Manage storage, compute, Slack, imports, and [AI assistant access](../mcp.md#permissions)         |
+| `Trash`        | Soft-deleted projects, datasets, and models (30-day recovery)                                     |
 
 ## Security
 
-Ultralytics Platform implements multiple security measures:
+Ultralytics Platform implements multiple [security measures](https://www.ultralytics.com/security):
 
 ### Authentication
 
@@ -81,9 +83,9 @@ Ultralytics Platform implements multiple security measures:
 
 ### Access Control
 
-- **Owner-only API keys**: Only the workspace owner can create, view, or revoke a workspace's API keys, because a
+- **Owner-only API keys**: Only workspace owners can create, view, or revoke a workspace's API keys, because a
   workspace key acts as the owner
-- **Team roles**: Owner, Admin, Editor, and Viewer roles (Pro and Enterprise)
+- **Team roles**: Owner, Admin, Editor, and Viewer roles with optional add-ons (Pro and Enterprise)
 - **Audit logging**: Track all account activity in the Activity feed
 
 ## Quick Links
@@ -103,11 +105,8 @@ Usernames cannot be changed after account creation. Your username is set during 
 
 ### How do I change my email?
 
-Manage your email addresses directly on the platform:
-
-1. Go to `Settings > Profile`
-2. Scroll to the **Emails** section
-3. Add a new email, enter the 6-digit code sent to it, then set it as primary
+Change it in the **Email** card of `Settings > Profile` by confirming a 6-digit code sent to the new address. See
+[Settings](settings.md#email).
 
 ### How do I delete my account?
 
@@ -118,8 +117,8 @@ Account deletion is available in Settings:
 3. Click **Delete My Account**
 4. Type `DELETE` to confirm, then click **Delete My Account**
 
-In a team workspace the same card reads **Delete Team** and is visible only to the team owner. Remove every non-owner
-member first; the team's resources are deleted automatically.
+In a team workspace the same card reads **Delete Team** and is visible only to owners, and only the primary owner
+can complete it. Remove every other member first; the team's resources are deleted automatically.
 
 !!! warning "Permanent Action"
 
@@ -136,5 +135,5 @@ Yes, Ultralytics Platform implements:
 
 ### Can I change my data region?
 
-Your data region is selected during onboarding and can't be changed yourself. Contact support to request a region
+Your [data region](https://academy.ultralytics.com/courses/build-with-ultralytics-platform/regions-and-compliance) is selected during onboarding and can't be changed yourself. Contact support to request a region
 change. Dedicated deployments use the deployment region selected when each endpoint is created.

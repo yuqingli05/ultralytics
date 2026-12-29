@@ -2,6 +2,8 @@
 
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
+from __future__ import annotations
+
 from torch import nn
 
 from ultralytics.nn.modules.transformer import MLP
@@ -23,7 +25,7 @@ from .sam3.vitdet import ViT
 from .sam3.vl_combiner import SAM3VLBackbone
 
 
-def _create_vision_backbone(compile_mode=None, enable_inst_interactivity=True) -> Sam3DualViTDetNeck:
+def _create_vision_backbone(compile_mode=None) -> Sam3DualViTDetNeck:
     """Create SAM3 visual backbone with ViT and neck."""
     # Position encoding
     position_encoding = PositionEmbeddingSine(
@@ -45,18 +47,10 @@ def _create_vision_backbone(compile_mode=None, enable_inst_interactivity=True) -
         norm_layer="LayerNorm",
         drop_path_rate=0.1,
         qkv_bias=True,
-        use_abs_pos=True,
-        tile_abs_pos=True,
         global_att_blocks=(7, 15, 23, 31),
-        rel_pos_blocks=(),
-        use_rope=True,
         use_interp_rope=True,
         window_size=24,
-        pretrain_use_cls_token=True,
-        retain_cls_token=False,
         ln_pre=True,
-        ln_post=False,
-        return_interm_layers=False,
         bias_patch_embed=False,
         compile_mode=compile_mode,
     )
@@ -65,7 +59,6 @@ def _create_vision_backbone(compile_mode=None, enable_inst_interactivity=True) -
         d_model=256,
         scale_factors=[4.0, 2.0, 1.0, 0.5],
         trunk=vit_backbone,
-        add_sam2_neck=enable_inst_interactivity,
     )
 
 
@@ -79,7 +72,6 @@ def _create_sam3_transformer() -> TransformerWrapper:
             pos_enc_at_attn=True,
             pos_enc_at_cross_attn_keys=False,
             pos_enc_at_cross_attn_queries=False,
-            pre_norm=True,
             self_attention=nn.MultiheadAttention(
                 num_heads=8,
                 dropout=0.1,
@@ -94,12 +86,6 @@ def _create_sam3_transformer() -> TransformerWrapper:
             ),
         ),
         num_layers=6,
-        d_model=256,
-        num_feature_levels=1,
-        frozen=False,
-        use_act_checkpoint=True,
-        add_pooled_text_to_img_feat=False,
-        pool_text_with_mask=True,
     )
     decoder: TransformerDecoder = TransformerDecoder(
         layer=TransformerDecoderLayer(
@@ -112,36 +98,26 @@ def _create_sam3_transformer() -> TransformerWrapper:
                 embed_dim=256,
             ),
             n_heads=8,
-            use_text_cross_attention=True,
         ),
         num_layers=6,
         num_queries=200,
-        return_intermediate=True,
-        box_refine=True,
-        num_o2m_queries=0,
-        dac=True,
-        boxRPB="log",
         d_model=256,
-        frozen=False,
-        interaction_layer=None,
-        dac_use_selfatt_ln=True,
-        use_act_checkpoint=True,
-        presence_token=True,
     )
 
-    return TransformerWrapper(encoder=encoder, decoder=decoder, d_model=256)
+    return TransformerWrapper(encoder=encoder, decoder=decoder)
 
 
-def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = True, compile: bool = False):
-    """Build SAM3 image model.
+def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = True, compile: bool | str = False):
+    """Build the SAM3 semantic (text and box prompted) image model.
 
     Args:
-        checkpoint_path: Optional path to model checkpoint
-        enable_segmentation: Whether to enable segmentation head
-        compile: Whether to enable compilation of the model
+        checkpoint_path (str): Path to the model checkpoint.
+        enable_segmentation (bool): Whether to build the segmentation head.
+        compile (bool | str): torch.compile mode for the vision backbone and pixel decoder; True means "default" and
+            False disables compilation.
 
     Returns:
-        A SAM3 image model
+        (SAM3SemanticModel): A configured and initialized SAM3 image model in eval mode.
     """
     try:
         import clip
@@ -151,8 +127,8 @@ def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = Tru
         check_requirements("git+https://github.com/ultralytics/CLIP.git")
         import clip
     # Create visual components
-    compile_mode = "default" if compile else None
-    vision_encoder = _create_vision_backbone(compile_mode=compile_mode, enable_inst_interactivity=True)
+    compile_mode = "default" if compile is True else compile or None
+    vision_encoder = _create_vision_backbone(compile_mode=compile_mode)
 
     # Create text components
     text_encoder = VETextEncoder(
@@ -187,11 +163,6 @@ def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = Tru
     segmentation_head = (
         UniversalSegmentationHead(
             hidden_dim=256,
-            upsampling_stages=3,
-            aux_masks=False,
-            presence_head=False,
-            dot_product_scorer=None,
-            act_ckpt=True,
             cross_attend_prompt=nn.MultiheadAttention(
                 num_heads=8,
                 dropout=0,
@@ -216,10 +187,6 @@ def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = Tru
             scale=None,
             temperature=10000,
         ),
-        encode_boxes_as_points=False,
-        boxes_direct_project=True,
-        boxes_pool=True,
-        boxes_pos_enc=True,
         d_model=256,
         num_layers=3,
         layer=TransformerEncoderLayer(
@@ -227,13 +194,9 @@ def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = Tru
             dim_feedforward=2048,
             dropout=0.1,
             pos_enc_at_attn=False,
-            pre_norm=True,
             pos_enc_at_cross_attn_queries=False,
             pos_enc_at_cross_attn_keys=True,
         ),
-        use_act_ckpt=True,
-        add_cls=True,
-        add_post_encode_proj=True,
     )
 
     # Create the SAM3SemanticModel model
@@ -242,11 +205,7 @@ def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = Tru
         transformer=transformer,
         input_geometry_encoder=input_geometry_encoder,
         segmentation_head=segmentation_head,
-        num_feature_levels=1,
-        o2m_mask_predict=True,
         dot_prod_scoring=dot_prod_scoring,
-        use_instance_query=False,
-        multimask_output=True,
     )
 
     # Load checkpoint
@@ -255,12 +214,13 @@ def build_sam3_image_model(checkpoint_path: str, enable_segmentation: bool = Tru
     return model
 
 
-def build_interactive_sam3(checkpoint_path: str, compile=None, with_backbone=True) -> SAM3Model:
-    """Build the SAM3 Tracker module for video tracking.
+def build_interactive_sam3(checkpoint_path: str, compile: bool | str = False, with_backbone: bool = True) -> SAM3Model:
+    """Build the interactive SAM3 tracker model used for point/box prompted and video segmentation.
 
     Args:
         checkpoint_path (str): Path to model checkpoint.
-        compile (str | None): Compilation mode for the vision backbone.
+        compile (bool | str): torch.compile mode for the vision backbone; True means "default" and False disables
+            compilation.
         with_backbone (bool): Whether to include the vision backbone in the model.
 
     Returns:
@@ -299,8 +259,9 @@ def build_interactive_sam3(checkpoint_path: str, compile=None, with_backbone=Tru
         num_layers=4,
     )
 
+    compile_mode = "default" if compile is True else compile or None
     backbone = (
-        SAM3VLBackbone(scalp=1, visual=_create_vision_backbone(compile_mode=compile), text=None)
+        SAM3VLBackbone(scalp=1, visual=_create_vision_backbone(compile_mode=compile_mode), text=None)
         if with_backbone
         else None
     )
@@ -351,9 +312,17 @@ def build_interactive_sam3(checkpoint_path: str, compile=None, with_backbone=Tru
 def _load_checkpoint(model, checkpoint, interactive=False):
     """Load SAM3 model checkpoint from file."""
     with open(checkpoint, "rb") as f:
-        ckpt = torch_load(f)
+        ckpt = torch_load(f, weights_only=True)
     if "model" in ckpt and isinstance(ckpt["model"], dict):
         ckpt = ckpt["model"]
+    # SAM 3.1 nests its point-prompt head as tracker.model.interactive_* beside the multiplex video tracker and renames
+    # its neck to interactive_convs, so map both onto the SAM 3 names (no-op for SAM 3 checkpoints)
+    ckpt = {
+        k.replace("tracker.model.interactive_", "tracker.")
+        .replace("tracker.model.interactivity_", "tracker.")
+        .replace("interactive_convs", "sam2_convs"): v
+        for k, v in ckpt.items()
+    }
     sam3_image_ckpt = {k.replace("detector.", ""): v for k, v in ckpt.items() if "detector" in k}
     if interactive:
         sam3_image_ckpt.update(

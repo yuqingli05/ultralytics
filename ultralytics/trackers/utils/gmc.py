@@ -11,13 +11,15 @@ from ultralytics.utils import LOGGER
 
 
 class GMC:
-    """Generalized Motion Compensation (GMC) class for tracking and object detection in video frames.
+    """Generalized Motion Compensation (GMC) class for estimating camera motion between video frames.
 
-    This class provides methods for tracking and detecting objects based on several tracking algorithms including ORB,
-    SIFT, ECC, and Sparse Optical Flow. It also supports downscaling of frames for computational efficiency.
+    This class estimates a 2x3 affine warp between consecutive frames using one of several methods including ORB, SIFT,
+    ECC, and Sparse Optical Flow, so trackers can compensate for camera motion. It also supports downscaling of frames
+    for computational efficiency.
 
     Attributes:
-        method (str | None): The tracking method to use. Options include 'orb', 'sift', 'ecc', 'sparseOptFlow', None.
+        method (str | None): The motion estimation method to use. Options include 'orb', 'sift', 'ecc', 'sparseOptFlow',
+            or None (identity warp).
         downscale (int): Factor by which to downscale the frames for processing.
         prevFrame (np.ndarray | None): Previous frame for tracking.
         prevKeyPoints (tuple | np.ndarray | None): Keypoints from the previous frame.
@@ -40,12 +42,16 @@ class GMC:
         (2, 3)
     """
 
-    def __init__(self, method: str = "sparseOptFlow", downscale: int = 2) -> None:
+    def __init__(self, method: str | None = "sparseOptFlow", downscale: int = 2) -> None:
         """Initialize a Generalized Motion Compensation (GMC) object with tracking method and downscale factor.
 
         Args:
-            method (str): The tracking method to use. Options include 'orb', 'sift', 'ecc', 'sparseOptFlow', 'none'.
-            downscale (int): Downscale factor for processing frames.
+            method (str | None): The motion estimation method to use. Options include 'orb', 'sift', 'ecc',
+                'sparseOptFlow', or 'none'/None for an identity warp.
+            downscale (int): Downscale factor for processing frames, clamped to a minimum of 1.
+
+        Raises:
+            ValueError: If `method` is not a supported GMC method.
         """
         super().__init__()
 
@@ -83,20 +89,18 @@ class GMC:
         else:
             raise ValueError(f"Unknown GMC method: {method}")
 
-        self.prevFrame = None
-        self.prevKeyPoints = None
-        self.prevDescriptors = None
-        self.initializedFirstFrame = False
+        self.reset_params()
 
-    def apply(self, raw_frame: np.ndarray, detections: list | None = None) -> np.ndarray:
-        """Estimate a 2×3 motion compensation warp for a frame.
+    def apply(self, raw_frame: np.ndarray, detections: np.ndarray | list | None = None) -> np.ndarray:
+        """Estimate a 2x3 motion compensation warp for a frame.
 
         Args:
             raw_frame (np.ndarray): The raw frame to be processed, with shape (H, W, C).
-            detections (list, optional): List of detections to be used in the processing.
+            detections (np.ndarray | list, optional): Detection boxes in [x1, y1, x2, y2, ...] format whose regions are
+                excluded from keypoint detection. Only used by the 'orb' and 'sift' methods.
 
         Returns:
-            (np.ndarray): Transformation matrix with shape (2, 3).
+            (np.ndarray): Transformation matrix with shape (2, 3). Identity when `method` is None.
 
         Examples:
             >>> gmc = GMC(method="sparseOptFlow")
@@ -130,8 +134,8 @@ class GMC:
             >>> print(transformation_matrix.shape)
             (2, 3)
         """
-        height, width, c = raw_frame.shape
-        frame = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY) if c == 3 else raw_frame
+        frame = self._to_gray(raw_frame)
+        height, width = frame.shape
         H = np.eye(2, 3, dtype=np.float32)
 
         # Downscale image for computational efficiency
@@ -147,7 +151,7 @@ class GMC:
 
         # Run the ECC algorithm to find transformation matrix
         try:
-            (_, H) = cv2.findTransformECC(self.prevFrame, frame, H, self.warp_mode, self.criteria, None, 1)
+            (_, H) = cv2.findTransformECC(self.prevFrame, frame, H.copy(), self.warp_mode, self.criteria, None, 1)
             H[:, 2] *= (width / frame.shape[1], height / frame.shape[0])
         except Exception as e:
             LOGGER.warning(f"findTransformECC failed; using identity warp. {e}")
@@ -155,12 +159,13 @@ class GMC:
         self.prevFrame = frame.copy()
         return H
 
-    def apply_features(self, raw_frame: np.ndarray, detections: list | None = None) -> np.ndarray:
+    def apply_features(self, raw_frame: np.ndarray, detections: np.ndarray | list | None = None) -> np.ndarray:
         """Apply feature-based methods like ORB or SIFT to a raw frame.
 
         Args:
             raw_frame (np.ndarray): The raw frame to be processed, with shape (H, W, C).
-            detections (list, optional): List of detections to be used in the processing.
+            detections (np.ndarray | list, optional): Detection boxes in [x1, y1, x2, y2, ...] format whose regions are
+                excluded from keypoint detection.
 
         Returns:
             (np.ndarray): Transformation matrix with shape (2, 3).
@@ -172,8 +177,8 @@ class GMC:
             >>> print(transformation_matrix.shape)
             (2, 3)
         """
-        height, width, c = raw_frame.shape
-        frame = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY) if c == 3 else raw_frame
+        frame = self._to_gray(raw_frame)
+        height, width = frame.shape
         H = np.eye(2, 3)
 
         # Downscale image for computational efficiency
@@ -189,7 +194,7 @@ class GMC:
         # Exclude detection regions from mask to avoid tracking detected objects
         if detections is not None:
             for det in detections:
-                tlbr = (det[:4] / self.downscale).astype(np.int_)
+                tlbr = np.maximum(0, (np.asarray(det[:4]) / self.downscale).astype(np.int_))
                 mask[tlbr[1] : tlbr[3], tlbr[0] : tlbr[2]] = 0
 
         # Find keypoints and compute descriptors
@@ -256,22 +261,28 @@ class GMC:
         prevPoints = np.asarray(prevPoints).reshape(-1, 2)[good]
         currPoints = np.asarray(currPoints).reshape(-1, 2)[good]
 
-        # Estimate transformation matrix using RANSAC
-        if prevPoints.shape[0] > 4:
-            H, inliers = cv2.estimateAffinePartial2D(prevPoints, currPoints, cv2.RANSAC)
-
-            # Scale translation components back to original resolution
-            if self.downscale > 1.0:
-                H[0, 2] *= self.downscale
-                H[1, 2] *= self.downscale
-        else:
-            LOGGER.warning("not enough matching points")
+        H = self._estimate_affine(prevPoints, currPoints)
 
         # Store current frame data for next iteration
         self.prevFrame = frame.copy()
         self.prevKeyPoints = copy.copy(keypoints)
         self.prevDescriptors = copy.copy(descriptors)
 
+        return H
+
+    def _estimate_affine(self, prev_points: np.ndarray, curr_points: np.ndarray) -> np.ndarray:
+        """Estimate a 2x3 partial affine transform via RANSAC and scale translation back to full resolution."""
+        H = np.eye(2, 3)
+        if prev_points.shape[0] > 4:
+            H_est = cv2.estimateAffinePartial2D(prev_points, curr_points, cv2.RANSAC)[0]
+            if H_est is None:  # degenerate point sets: keep identity
+                LOGGER.warning("affine estimation failed")
+            else:
+                H = H_est
+                if self.downscale > 1.0:
+                    H[:, 2] *= self.downscale
+        else:
+            LOGGER.warning("not enough matching points")
         return H
 
     def apply_sparseoptflow(self, raw_frame: np.ndarray) -> np.ndarray:
@@ -290,8 +301,8 @@ class GMC:
             >>> print(transformation_matrix.shape)
             (2, 3)
         """
-        height, width, c = raw_frame.shape
-        frame = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY) if c == 3 else raw_frame
+        frame = self._to_gray(raw_frame)
+        height, width = frame.shape
         H = np.eye(2, 3)
 
         # Downscale image for computational efficiency
@@ -301,31 +312,15 @@ class GMC:
         # Find good features to track
         keypoints = cv2.goodFeaturesToTrack(frame, mask=None, **self.feature_params)
 
-        # Handle first frame initialization
-        if not self.initializedFirstFrame or self.prevKeyPoints is None:
+        # Start a new optical-flow history when either frame has no keypoints (e.g. a blank frame) or the size changed
+        if keypoints is None or self.prevKeyPoints is None or self.prevFrame.shape != frame.shape:
             self.prevFrame = frame.copy()
             self.prevKeyPoints = copy.copy(keypoints)
             self.initializedFirstFrame = True
             return H
 
-        # Calculate optical flow using Lucas-Kanade method
-        matchedKeypoints, status, _ = cv2.calcOpticalFlowPyrLK(self.prevFrame, frame, self.prevKeyPoints, None)
-
-        # Extract successfully tracked points
-        good = status.ravel().astype(bool)
-        prevPoints = self.prevKeyPoints[good]
-        currPoints = matchedKeypoints[good]
-
-        # Estimate transformation matrix using RANSAC
-        if prevPoints.shape[0] > 4:
-            H, _ = cv2.estimateAffinePartial2D(prevPoints, currPoints, cv2.RANSAC)
-
-            # Scale translation components back to original resolution
-            if self.downscale > 1.0:
-                H[0, 2] *= self.downscale
-                H[1, 2] *= self.downscale
-        else:
-            LOGGER.warning("not enough matching points")
+        prevPoints, currPoints = self._sparse_matches(frame)
+        H = self._estimate_affine(prevPoints, currPoints)
 
         # Store current frame data for next iteration
         self.prevFrame = frame.copy()
@@ -333,9 +328,57 @@ class GMC:
 
         return H
 
+    def _sparse_matches(self, frame, max_error=None, **flow):
+        """Track the previous frame's keypoints and return valid correspondences."""
+        matched, status, error = cv2.calcOpticalFlowPyrLK(self.prevFrame, frame, self.prevKeyPoints, None, **flow)
+        valid = status.ravel().astype(bool)
+        if max_error is not None:
+            valid &= error.ravel() < max_error
+        return self.prevKeyPoints[valid], matched[valid]
+
+    def _apply_retained_sparseoptflow(self, raw_frame):
+        """Estimate similarity motion while retaining reliable corners across frames."""
+        height, width = raw_frame.shape[:2]
+        scale = min(1.0, 208 / width)
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        frame = self._to_gray(cv2.resize(raw_frame, size))
+        warp = np.eye(2, 3, dtype=np.float32)
+        if self.prevFrame is not None and frame.shape != self.prevFrame.shape:
+            self.prevKeyPoints = None
+        if self.prevKeyPoints is not None and len(self.prevKeyPoints) >= 6:
+            previous, points = self._sparse_matches(
+                frame, max_error=28, winSize=(11, 11), maxLevel=2, criteria=(3, 12, 0.04)
+            )
+            if len(previous) >= 6:
+                for method, share in ((cv2.LMEDS, 0.5), (cv2.RANSAC, 0.2)):  # LMEDS needs a static majority
+                    transform = cv2.estimateAffinePartial2D(
+                        previous, points, method=method, ransacReprojThreshold=1.5, maxIters=100
+                    )[0]
+                    if transform is None:
+                        continue
+                    keep = np.linalg.norm(cv2.transform(previous, transform) - points, axis=2)[:, 0] <= 1.5
+                    if keep.sum() >= max(5, share * len(previous)):
+                        warp[:], points = transform, points[keep]
+                        break
+            self.prevKeyPoints = points
+        if self.prevKeyPoints is None or len(self.prevKeyPoints) < 24 or self._flow_frames % 5 == 0:
+            self.prevKeyPoints = cv2.goodFeaturesToTrack(frame, 56, 0.015, 10)
+        self.prevFrame = frame
+        self._flow_frames += 1
+        warp[:, 2] /= scale
+        return warp
+
+    @staticmethod
+    def _to_gray(frame: np.ndarray) -> np.ndarray:
+        """Convert a frame with any number of channels to 2D grayscale, using the first three of a multispectral one."""
+        if frame.ndim == 3:  # cv2.resize drops the channel axis of a single-channel frame
+            frame = cv2.cvtColor(frame[..., :3], cv2.COLOR_BGR2GRAY) if frame.shape[2] > 2 else frame[..., 0]
+        return frame
+
     def reset_params(self) -> None:
         """Reset the internal parameters including previous frame, keypoints, and descriptors."""
         self.prevFrame = None
         self.prevKeyPoints = None
         self.prevDescriptors = None
         self.initializedFirstFrame = False
+        self._flow_frames = 0

@@ -1,6 +1,5 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
-"""
-Ultralytics neural network modules.
+"""Ultralytics neural network modules.
 
 This module provides access to various neural network components used in Ultralytics models, including convolution
 blocks, attention mechanisms, transformer components, and detection/segmentation heads.
@@ -14,7 +13,7 @@ Examples:
     >>> m = Conv(128, 128)
     >>> f = f"{m._get_name()}.onnx"
     >>> torch.onnx.export(m, x, f)
-    >>> subprocess.run(f"onnxslim {f} {f} && open {f}", shell=True, check=True)  # pip install onnxslim
+    >>> subprocess.run(["open", f], check=True)
 """
 
 from .block import (

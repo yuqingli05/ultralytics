@@ -3,7 +3,7 @@ comments: true
 license:
     name: CC-BY-SA-3.0
     url: https://creativecommons.org/licenses/by-sa/3.0/
-description: Explore the Hypersim depth dataset for monocular depth estimation, a photorealistic synthetic indoor dataset with dense per-pixel ground truth used to train Ultralytics YOLO26-Depth models.
+description: Hypersim is a photorealistic synthetic indoor dataset with exact per-pixel depth, used to train Ultralytics YOLO26-Depth. Download, convert, and train on it.
 keywords: Ultralytics, YOLO, depth estimation, Hypersim, synthetic indoor dataset, photorealistic, dense depth, monocular depth
 ---
 
@@ -39,7 +39,7 @@ git clone https://github.com/apple/ml-hypersim && cd ml-hypersim
 python code/python/tools/dataset_download_images.py --downloads_dir ./downloads --decompress_dir ./scenes
 ```
 
-RGB frames are the `frame.*.tonemap.jpg` previews and depth lives in `frame.*.depth_meters.hdf5`. The stored values are **ray distances to the camera center, not planar depth** — convert before saving, and map the NaN pixels (windows, sky) to 0 (invalid). Use the official `metadata_images_split_scene_v1.csv` scene split for train/val assignment. Reference conversion to the [Ultralytics depth dataset format](index.md):
+RGB frames are the `frame.*.tonemap.jpg` previews and depth lives in `frame.*.depth_meters.hdf5`. The stored values are **ray distances to the camera center, not planar depth** — convert before saving, and map the NaN pixels (windows, sky) to 0 (invalid). The published split uses all 74,619 public images and holds out the 42 whole scenes in `VAL_SCENES` below for val. It does not follow the official `metadata_images_split_scene_v1.csv` split. Reference conversion to the Ultralytics depth dataset format:
 
 ```python
 import shutil
@@ -54,15 +54,60 @@ W, H, FOCAL = 1024, 768, 886.81  # Hypersim camera intrinsics
 x, y = np.meshgrid(np.linspace(-W / 2, W / 2, W), np.linspace(-H / 2, H / 2, H))
 ray2plane = (FOCAL / np.sqrt(x**2 + y**2 + FOCAL**2)).astype(np.float32)  # distance → planar depth
 
+VAL_SCENES = {
+    "ai_001_003",
+    "ai_001_008",
+    "ai_002_005",
+    "ai_007_001",
+    "ai_007_005",
+    "ai_008_008",
+    "ai_010_005",
+    "ai_011_006",
+    "ai_013_009",
+    "ai_017_004",
+    "ai_017_006",
+    "ai_017_010",
+    "ai_018_006",
+    "ai_019_001",
+    "ai_019_003",
+    "ai_019_007",
+    "ai_022_010",
+    "ai_024_008",
+    "ai_024_014",
+    "ai_026_006",
+    "ai_026_014",
+    "ai_027_007",
+    "ai_027_008",
+    "ai_028_003",
+    "ai_031_004",
+    "ai_032_002",
+    "ai_033_009",
+    "ai_034_002",
+    "ai_034_003",
+    "ai_036_003",
+    "ai_036_006",
+    "ai_036_007",
+    "ai_038_004",
+    "ai_043_006",
+    "ai_044_007",
+    "ai_044_009",
+    "ai_052_008",
+    "ai_053_002",
+    "ai_053_005",
+    "ai_053_009",
+    "ai_053_016",
+    "ai_053_017",
+}
 src, dst = Path("scenes"), Path("datasets/depth-hypersim")
-out = "train"  # assign per scene from metadata_images_split_scene_v1.csv
-(dst / f"images/{out}").mkdir(parents=True, exist_ok=True)
-(dst / f"depth/{out}").mkdir(parents=True, exist_ok=True)
 for h5 in sorted(src.rglob("*.depth_meters.hdf5")):
     scene, cam, frame = h5.parts[-4], h5.parent.name.split("_geometry")[0], h5.name.split(".")[1]
+    out = "val" if scene in VAL_SCENES else "train"
+    (dst / f"images/{out}").mkdir(parents=True, exist_ok=True)
+    (dst / f"depth/{out}").mkdir(parents=True, exist_ok=True)
     rgb = h5.parents[1] / f"{cam}_final_preview" / f"frame.{frame}.tonemap.jpg"
-    dist = np.asarray(h5py.File(h5)["dataset"], np.float32)
-    depth = np.nan_to_num(dist * ray2plane, nan=0.0)  # NaN (sky, glass) → 0 = invalid
+    with h5py.File(h5, "r") as f:
+        dist = np.asarray(f["dataset"], np.float32)
+    depth = np.nan_to_num(dist * ray2plane, nan=0.0, posinf=0.0, neginf=0.0)  # NaN/inf (sky, glass) → 0 = invalid
     name = f"{scene}_{cam}_{frame}"
     save_depth_png(dst / f"depth/{out}/{name}.png", depth)
     shutil.copy(rgb, dst / f"images/{out}/{name}.jpg")
@@ -86,7 +131,7 @@ A YAML file is used to define the dataset configuration. It contains information
 
 ## Usage
 
-To train a YOLO26n-Depth model on the Hypersim dataset with an image size of 640, you can use the following code snippets. For a comprehensive list of available arguments, refer to the model [Training](../../modes/train.md) page.
+To [train](../../modes/train.md) a [YOLO26n-depth](https://platform.ultralytics.com/ultralytics/yolo26/yolo26n-depth) model on the Hypersim dataset with an image size of 640, you can use the following code snippets.
 
 !!! example "Train Example"
 
@@ -117,7 +162,7 @@ The YOLO26 depth family (`yolo26n-depth.pt`, `yolo26s-depth.pt`, `yolo26m-depth.
 
 If you use the Hypersim dataset in your research or development work, please cite the following paper:
 
-!!! quote ""
+!!! quote "Citation"
 
     === "BibTeX"
 

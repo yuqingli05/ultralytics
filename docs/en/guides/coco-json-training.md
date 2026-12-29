@@ -7,7 +7,7 @@ keywords: COCO JSON training, train YOLO on COCO JSON, COCO JSON without convers
 
 # How to Train YOLO on COCO JSON Without Converting
 
-[Annotations](https://www.ultralytics.com/glossary/data-labeling) in [COCO JSON](https://cocodataset.org/#format-data) format can be used directly for [Ultralytics YOLO](https://www.ultralytics.com) training without converting to `.txt` files first. This works by subclassing [`YOLODataset`](../reference/data/dataset.md#ultralytics.data.dataset.YOLODataset) to parse COCO JSON on the fly and wiring it into the training pipeline through a custom trainer.
+[Annotations](https://www.ultralytics.com/glossary/data-annotation) in [COCO JSON](https://cocodataset.org/#format-data) format can be used directly for [Ultralytics YOLO](https://www.ultralytics.com/yolo) training without converting to `.txt` files first. This works by subclassing [`YOLODataset`](../reference/data/dataset.md#ultralytics.data.dataset.YOLODataset) to parse COCO JSON on the fly and wiring it into the training pipeline through a [custom trainer](custom-trainer.md).
 
 ## Why Train Directly on COCO JSON
 
@@ -84,8 +84,8 @@ class COCODataset(YOLODataset):
                 # COCO: [x, y, w, h] top-left in pixels -> YOLO: [cx, cy, w, h] center normalized
                 box = np.array(ann["bbox"], dtype=np.float32)
                 box[:2] += box[2:] / 2  # top-left to center
-                box[[0, 2]] /= w  # normalize x
-                box[[1, 3]] /= h  # normalize y
+                box[0:4:2] /= w  # normalize x
+                box[1:4:2] /= h  # normalize y
                 if box[2] <= 0 or box[3] <= 0:
                     continue
                 cls = categories[ann["category_id"]]
@@ -117,7 +117,7 @@ class COCODataset(YOLODataset):
             assert cache["version"] == DATASET_CACHE_VERSION
             assert cache["hash"] == get_hash([self.json_file, str(self.img_path)])
             self.im_files = [lb["im_file"] for lb in cache["labels"]]
-        except (FileNotFoundError, AssertionError, AttributeError, KeyError, ModuleNotFoundError):
+        except Exception:  # missing, stale, or unreadable cache
             cache = self.cache_labels(cache_path)
         cache.pop("hash", None)
         cache.pop("version", None)
@@ -126,9 +126,9 @@ class COCODataset(YOLODataset):
 
 Parsed labels are saved to a `.cache` file next to the JSON (e.g. `instances_train.cache`). On subsequent training runs, the cache is loaded directly, skipping JSON parsing.
 
-!!! warning "The cache key is the JSON's file size, not its contents"
+!!! note "The cache key is file metadata, not contents"
 
-    `get_hash()` hashes file sizes and paths rather than file contents, so a re-run re-parses the JSON only when the JSON's byte count changes. Adding or removing images may also shift the image directory's own size and trigger a rebuild, but do not rely on it — the hash never inspects individual image files, so swapping one image for another can leave the size unchanged. An edit that preserves the byte count — nudging a coordinate, flipping `iscrowd`, swapping two equal-length class names — leaves the stale cache in place and trains on the old annotations with no warning, and replacing an image in place is invisible for the same reason. Delete the `.cache` file after editing annotations or images in place.
+    `get_hash()` hashes each path with its file size and modification time rather than its contents, so editing the JSON re-parses it on the next run. The image directory counts only as a folder: adding or removing an image directly inside it triggers a rebuild, but replacing an image in place, or adding or removing one in a subfolder (a `file_name` such as `sub/img.jpg`), does not. Delete the `.cache` file after those changes, or if a tool rewrites the JSON and restores its original modification time.
 
 ## Connecting the Dataset to the Training Pipeline
 
@@ -141,6 +141,7 @@ The dataset also resets `fraction` to `1.0`. `BaseDataset` applies that argument
 ```python
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.utils import colorstr
+from ultralytics.utils.torch_utils import unwrap_model
 
 
 class COCOTrainer(DetectionTrainer):
@@ -149,6 +150,7 @@ class COCOTrainer(DetectionTrainer):
     def build_dataset(self, img_path, mode="train", batch=None):
         """Build a COCODataset for the given split using the JSON file from the data config."""
         json_file = self.data["train_json"] if mode == "train" else self.data["val_json"]
+        gs = max(int(unwrap_model(self.model).stride.max()), 32) if hasattr(self, "model") and self.model else 32
         return COCODataset(
             img_path=img_path,
             json_file=json_file,
@@ -159,7 +161,7 @@ class COCOTrainer(DetectionTrainer):
             rect=self.args.rect or mode == "val",
             cache=self.args.cache or None,
             single_cls=self.args.single_cls or False,
-            stride=int(self.model.stride.max()) if hasattr(self, "model") and self.model else 32,
+            stride=gs,
             pad=0.0 if mode == "train" else 0.5,
             prefix=colorstr(f"{mode}: "),
             task=self.args.task,
@@ -237,6 +239,7 @@ from ultralytics.data.dataset import DATASET_CACHE_VERSION, YOLODataset
 from ultralytics.data.utils import get_hash, load_dataset_cache_file, save_dataset_cache_file
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.utils import TQDM, colorstr
+from ultralytics.utils.torch_utils import unwrap_model
 
 
 class COCODataset(YOLODataset):
@@ -277,8 +280,8 @@ class COCODataset(YOLODataset):
                     continue
                 box = np.array(ann["bbox"], dtype=np.float32)
                 box[:2] += box[2:] / 2
-                box[[0, 2]] /= w
-                box[[1, 3]] /= h
+                box[0:4:2] /= w
+                box[1:4:2] /= h
                 if box[2] <= 0 or box[3] <= 0:
                     continue
                 cls = categories[ann["category_id"]]
@@ -310,7 +313,7 @@ class COCODataset(YOLODataset):
             assert cache["version"] == DATASET_CACHE_VERSION
             assert cache["hash"] == get_hash([self.json_file, str(self.img_path)])
             self.im_files = [lb["im_file"] for lb in cache["labels"]]
-        except (FileNotFoundError, AssertionError, AttributeError, KeyError, ModuleNotFoundError):
+        except Exception:  # missing, stale, or unreadable cache
             cache = self.cache_labels(cache_path)
         cache.pop("hash", None)
         cache.pop("version", None)
@@ -323,6 +326,7 @@ class COCOTrainer(DetectionTrainer):
     def build_dataset(self, img_path, mode="train", batch=None):
         """Build a COCODataset for the given split using the JSON file from the data config."""
         json_file = self.data["train_json"] if mode == "train" else self.data["val_json"]
+        gs = max(int(unwrap_model(self.model).stride.max()), 32) if hasattr(self, "model") and self.model else 32
         return COCODataset(
             img_path=img_path,
             json_file=json_file,
@@ -333,7 +337,7 @@ class COCOTrainer(DetectionTrainer):
             rect=self.args.rect or mode == "val",
             cache=self.args.cache or None,
             single_cls=self.args.single_cls or False,
-            stride=int(self.model.stride.max()) if hasattr(self, "model") and self.model else 32,
+            stride=gs,
             pad=0.0 if mode == "train" else 0.5,
             prefix=colorstr(f"{mode}: "),
             task=self.args.task,
@@ -346,7 +350,7 @@ model = YOLO("yolo26n.pt")
 model.train(data="dataset.yaml", epochs=100, imgsz=640, trainer=COCOTrainer)
 ```
 
-You now have a minimal dataset and trainer that train Ultralytics YOLO directly on COCO JSON, with annotations staying the single source of truth and no intermediate `.txt` files. Extend the `cache_labels()` method with `segments` or `keypoints` to cover segmentation and pose, and see the [Model Training Tips](model-training-tips.md) guide for [hyperparameter](https://www.ultralytics.com/glossary/hyperparameter-tuning) tuning recommendations.
+You now have a minimal dataset and trainer that train Ultralytics YOLO directly on COCO JSON, with annotations staying the single source of truth and no intermediate `.txt` files. Extend the `cache_labels()` method with `segments` or `keypoints` to cover segmentation and pose.
 
 ## FAQ
 
@@ -364,7 +368,7 @@ This guide covers [object detection](https://www.ultralytics.com/glossary/object
 
 ### Do augmentations work with this custom dataset?
 
-Yes. `COCODataset` extends `YOLODataset`, so all built-in [data augmentations](yolo-data-augmentation.md) — [mosaic](yolo-data-augmentation.md#mosaic-mosaic), [mixup](yolo-data-augmentation.md#mixup-mixup), [copy-paste](yolo-data-augmentation.md#copy-paste-copy_paste), and others — run without modification.
+Yes. `COCODataset` extends `YOLODataset`, so all built-in [data augmentations](yolo-data-augmentation.md) — [mosaic](yolo-data-augmentation.md#mosaic-mosaic), [mixup](yolo-data-augmentation.md#mixup-mixup), [CutMix](yolo-data-augmentation.md#cutmix-cutmix), and others — run without modification.
 
 ### How are category IDs mapped to class indices?
 
@@ -372,4 +376,4 @@ Categories are sorted by `id` and mapped to sequential indices starting from 0. 
 
 ### Is there a performance overhead compared to pre-converted labels?
 
-The COCO JSON is parsed once on the first training run. Parsed labels are saved to a `.cache` file, so subsequent runs load instantly without re-parsing. Training speed is identical to standard YOLO training since annotations are held in memory. The cache is keyed on the JSON's file size, so delete the `.cache` file after any edit that leaves the file the same length.
+The COCO JSON is parsed once on the first training run. Parsed labels are saved to a `.cache` file, so subsequent runs load instantly without re-parsing. Training speed is identical to standard YOLO training since annotations are held in memory. The cache is keyed on the JSON's size and modification time, so editing the JSON re-parses it automatically.

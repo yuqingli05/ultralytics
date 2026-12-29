@@ -48,11 +48,12 @@ def onnx2ascend(
     """
     _check_atc()
     output_dir = Path(output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(output_dir, ignore_errors=True)  # a re-export would keep another chip's model
+    output_dir.mkdir(parents=True)
 
     cmd = [
         "atc",
-        f"--model={Path(onnx_file).resolve()}",  # absolute: ATC runs with cwd=output_dir
+        f"--model={Path(onnx_file).resolve()}",  # absolute: ATC runs with cwd=scratch
         "--framework=5",  # 5 = ONNX
         f"--output={output_dir / f'{Path(onnx_file).stem}_{name}'}",  # ATC appends the .om suffix
         "--input_format=NCHW",

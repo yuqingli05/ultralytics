@@ -3,41 +3,43 @@
 from __future__ import annotations
 
 import os
+import traceback
+from functools import partial
+from html import escape
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from string import Template
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from ultralytics.data.utils import IMG_FORMATS
 from ultralytics.utils import LOGGER, TORCH_VERSION
-from ultralytics.utils.checks import check_requirements
 from ultralytics.utils.torch_utils import TORCH_2_4, select_device
 
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"  # Avoid OpenMP conflict on some systems
 
 
 class VisualAISearch:
-    """A semantic image search system that leverages OpenAI's CLIP for generating high-quality image and text embeddings
-    and NumPy cosine similarity for fast similarity-based retrieval.
+    """A semantic image search system using CLIP embeddings and cosine similarity for image retrieval.
 
-    This class aligns image and text embeddings in a shared semantic space, enabling users to search large collections
-    of images using natural language queries with high accuracy and speed.
+    This class leverages OpenAI's CLIP for generating image and text embeddings and NumPy cosine similarity for fast
+    similarity-based retrieval. It aligns image and text embeddings in a shared semantic space, enabling users to search
+    large collections of images using natural language queries with high accuracy and speed.
 
     Attributes:
-        data (str): Directory containing images.
-        device (str): Computation device, e.g., 'cpu' or 'cuda'.
-        index_path (str): Path to the numpy file storing image embeddings.
-        data_path_npy (str): Path to the numpy file storing image paths.
-        data_dir (Path): Path object for the data directory.
+        device (torch.device): Computation device selected from the `device` argument.
+        data_dir (Path): Path object for the image directory.
         model: Loaded CLIP model.
         index (np.ndarray): L2-normalized image embeddings used for cosine similarity search.
-        image_paths (list[str]): List of image file paths.
+        image_paths (list[str]): Image file names, aligned with the rows of `index`.
 
     Methods:
         extract_image_feature: Extract CLIP embedding from an image.
         extract_text_feature: Extract CLIP embedding from text.
-        load_or_build_index: Load existing embeddings or build them from images.
+        load_or_build_index: Build the embedding index from the images in the data directory.
         search: Perform semantic search for similar images.
 
     Examples:
@@ -46,15 +48,21 @@ class VisualAISearch:
         >>> results = searcher.search("a cat sitting on a chair", k=10)
     """
 
-    def __init__(self, **kwargs: Any) -> None:
-        """Initialize the VisualAISearch class with the embedding index and CLIP model."""
+    def __init__(self, data: str = "images", device: str | None = "cpu") -> None:
+        """Initialize the VisualAISearch class with the embedding index and CLIP model.
+
+        Args:
+            data (str): Image directory to index and search, downloaded from Ultralytics assets if missing.
+            device (str | None): Device used for CLIP inference (e.g. 'cpu', 'cuda', '0'), or None to auto-select.
+
+        Raises:
+            AssertionError: If the installed torch version is older than 2.4.
+        """
         assert TORCH_2_4, f"VisualAISearch requires torch>=2.4 (found torch=={TORCH_VERSION})"
         from ultralytics.nn.text_model import build_text_model
 
-        self.index_path = "embeddings.npy"
-        self.data_path_npy = "paths.npy"
-        self.data_dir = Path(kwargs.get("data", "images"))
-        self.device = select_device(kwargs.get("device", "cpu"))
+        self.data_dir = Path(data)
+        self.device = select_device(device)
 
         if not self.data_dir.exists():
             from ultralytics.utils import ASSETS_URL
@@ -66,18 +74,15 @@ class VisualAISearch:
             self.data_dir = Path("images")
 
         self.model = build_text_model("clip:ViT-B/32", device=self.device)
-
-        self.index = None
-        self.image_paths = []
-
         self.load_or_build_index()
 
     def extract_image_feature(self, path: Path) -> np.ndarray:
-        """Extract CLIP image embedding from the given image path."""
-        return self.model.encode_image(Image.open(path)).detach().cpu().numpy()
+        """Extract CLIP image embedding with shape (1, D) from the given image path."""
+        with Image.open(path) as img:
+            return self.model.encode_image(ImageOps.exif_transpose(img)).detach().cpu().numpy()
 
     def extract_text_feature(self, text: str) -> np.ndarray:
-        """Extract CLIP text embedding from the given text query."""
+        """Extract CLIP text embedding with shape (1, D) from the given text query."""
         return self.model.encode_text(self.model.tokenize([text])).detach().cpu().numpy()
 
     @staticmethod
@@ -93,22 +98,16 @@ class VisualAISearch:
         return x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
 
     def load_or_build_index(self) -> None:
-        """Load existing image embeddings or build them from the image directory.
+        """Build the image embedding index from the image directory.
 
-        Checks if the embeddings and image paths exist on disk. If found, loads them directly. Otherwise, builds the
-        index by extracting features from all images in the data directory, L2-normalizes them, and saves both the
-        embeddings and image paths for future use.
+        Extracts CLIP features from all images in the data directory and L2-normalizes them.
+
+        Raises:
+            RuntimeError: If no image embeddings could be generated from the data directory.
         """
-        # Check if the embeddings and corresponding image paths already exist
-        if Path(self.index_path).exists() and Path(self.data_path_npy).exists():
-            LOGGER.info("Loading existing embeddings...")
-            self.index = np.load(self.index_path)  # Load the L2-normalized embeddings from disk
-            self.image_paths = np.load(self.data_path_npy)  # Load the saved image path list
-            return  # Exit the function as the index is successfully loaded
-
-        # If the embeddings don't exist, start building them from scratch
         LOGGER.info("Building embeddings from images...")
         vectors = []  # List to store feature vectors of images
+        self.image_paths = []
 
         # Iterate over all image files in the data directory
         for file in self.data_dir.iterdir():
@@ -128,8 +127,6 @@ class VisualAISearch:
 
         vectors = np.vstack(vectors).astype("float32")  # Stack all vectors into a NumPy array and convert to float32
         self.index = self._normalize(vectors)  # L2-normalize so inner product equals cosine similarity
-        np.save(self.index_path, self.index)  # Save the embeddings to disk
-        np.save(self.data_path_npy, np.array(self.image_paths))  # Save the list of image paths to disk
 
         LOGGER.info(f"Indexed {len(self.image_paths)} images.")
 
@@ -142,7 +139,7 @@ class VisualAISearch:
             similarity_thresh (float, optional): Minimum similarity threshold for filtering results.
 
         Returns:
-            (list[str]): List of image filenames ranked by similarity score.
+            (list[str]): Image filenames with similarity >= `similarity_thresh`, ranked by descending similarity.
 
         Examples:
             Search for images matching a query
@@ -153,7 +150,6 @@ class VisualAISearch:
         scores = self.index @ text_feat[0]  # cosine similarity (embeddings are L2-normalized)
         top_k = np.argsort(scores)[::-1][: max(k, 0)]
         results = [(self.image_paths[i], float(scores[i])) for i in top_k if scores[i] >= similarity_thresh]
-        results.sort(key=lambda x: x[1], reverse=True)
 
         LOGGER.info("\nRanked Results:")
         for name, score in results:
@@ -162,25 +158,23 @@ class VisualAISearch:
         return [r[0] for r in results]
 
     def __call__(self, query: str) -> list[str]:
-        """Direct call interface for the search function."""
+        """Search for images matching `query` using the default `search` arguments."""
         return self.search(query)
 
 
 class SearchApp:
-    """A Flask-based web interface for semantic image search with natural language queries.
+    """A web interface for semantic image search with natural language queries.
 
     This class provides a clean, responsive frontend that enables users to input natural language queries and instantly
     view the most relevant images retrieved from the indexed database.
 
     Attributes:
-        render_template: Flask template rendering function.
-        request: Flask request object.
         searcher (VisualAISearch): Instance of the VisualAISearch class.
-        app (Flask): Flask application instance.
+        template (Template): HTML page template.
 
     Methods:
-        index: Process user queries and display search results.
-        run: Start the Flask web application.
+        index: Render the search page with the results of a query.
+        run: Start the web application on http://127.0.0.1:5000.
 
     Examples:
         Start a search application
@@ -192,31 +186,67 @@ class SearchApp:
         """Initialize the SearchApp with VisualAISearch backend.
 
         Args:
-            data (str, optional): Path to directory containing images to index and search.
-            device (str, optional): Device to run inference on (e.g. 'cpu', 'cuda').
+            data (str): Path to directory containing images to index and search.
+            device (str | None): Device used for CLIP inference (e.g. 'cpu', 'cuda', '0'), or None to auto-select.
         """
-        check_requirements("flask>=3.0.1")
-        from flask import Flask, render_template, request
-
-        self.render_template = render_template
-        self.request = request
         self.searcher = VisualAISearch(data=data, device=device)
-        self.app = Flask(
-            __name__,
-            template_folder="templates",
-            static_folder=Path(data).resolve(),  # Absolute path to serve images
-            static_url_path="/images",  # URL prefix for images
+        self.template = Template(
+            (Path(__file__).parent / "templates/similarity-search.html").read_text(encoding="utf-8")
         )
-        self.app.add_url_rule("/", view_func=self.index, methods=["GET", "POST"])
 
-    def index(self) -> str:
-        """Process user query and display search results in the web interface."""
-        results = []
-        if self.request.method == "POST":
-            query = self.request.form.get("query", "").strip()
-            results = self.searcher(query)
-        return self.render_template("similarity-search.html", results=results)
+    def index(self, query: str = "") -> str:
+        """Return the search page HTML, with ranked result images if a query is given."""
+        results = self.searcher(query) if query else []
+        cards = (f'<div class="card"><img src="/images/{quote(r)}" alt="Result Image" /></div>' for r in results)
+        return self.template.substitute(
+            query=escape(query), hidden="" if results else "hidden", results="\n      ".join(cards)
+        )
 
     def run(self, debug: bool = False) -> None:
-        """Start the Flask web application server."""
-        self.app.run(debug=debug)
+        """Serve the web application on http://127.0.0.1:5000 until interrupted.
+
+        Args:
+            debug (bool): Show the traceback in the browser when a search fails.
+        """
+        app, images = self, frozenset(self.searcher.image_paths)
+
+        class Handler(SimpleHTTPRequestHandler):
+            """Serve the search page and the indexed images."""
+
+            def send_page(self, query: str = "") -> BytesIO | None:
+                """Send the response headers and return the page body, or send a 500 response if the search fails."""
+                try:
+                    page = app.index(query).encode()
+                except Exception:
+                    LOGGER.exception("Search failed")
+                    return self.send_error(500, explain=traceback.format_exc() if debug else None)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                return BytesIO(page)
+
+            def send_head(self):
+                """Send the response headers of GET and HEAD requests and return the body to copy."""
+                path = unquote(urlsplit(self.path).path)
+                if path == "/":
+                    return self.send_page()
+                # Only indexed file names are served, so no other path can be reached
+                if path.startswith("/images/") and path[len("/images/") :] in images:
+                    self.path = quote(path[len("/images") :])
+                    return super().send_head()
+                self.send_error(404)
+
+            def do_POST(self) -> None:
+                """Answer a submitted search form."""
+                form = parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+                if page := self.send_page(form.get("query", [""])[0].strip()):
+                    self.copyfile(page, self.wfile)
+
+        handler = partial(Handler, directory=str(self.searcher.data_dir))
+        with ThreadingHTTPServer(("127.0.0.1", 5000), handler) as server:
+            LOGGER.info("Running on http://127.0.0.1:5000 (press CTRL+C to quit)")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass

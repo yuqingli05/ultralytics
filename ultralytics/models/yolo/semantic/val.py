@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
 from typing import Any
 
-import cv2
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -13,11 +12,10 @@ import torch.nn.functional as F
 from PIL import Image
 
 from ultralytics.data.dataset import SemanticDataset
-from ultralytics.data.utils import add_polygon_background
 from ultralytics.models.yolo.detect import DetectionValidator
-from ultralytics.utils import LOGGER, RANK
+from ultralytics.utils import LOGGER, RANK, ops
 from ultralytics.utils.metrics import ConfusionMatrix, SemanticMetrics
-from ultralytics.utils.plotting import plot_images
+from ultralytics.utils.torch_utils import interpolate_bilinear
 
 
 class SemanticSegmentationValidator(DetectionValidator):
@@ -35,22 +33,11 @@ class SemanticSegmentationValidator(DetectionValidator):
         >>> validator()
     """
 
-    def __init__(self, dataloader=None, save_dir=None, args=None, _callbacks=None):
-        """Initialize SemanticSegmentationValidator.
-
-        Args:
-            dataloader (DataLoader, optional): DataLoader for validation.
-            save_dir (Path, optional): Directory to save results.
-            args (dict, optional): Arguments for the validator.
-            _callbacks (dict, optional): Callback functions.
-        """
-        super().__init__(dataloader, save_dir, args, _callbacks)
-        self.args.task = "semantic"
-        self.dataset = None
-        self.results_dir = None
-        self.metrics = SemanticMetrics()
-        self.image_shapes = {}
-        self._semantic_target_shape = None
+    task = "semantic"
+    metrics_cls = SemanticMetrics
+    dataset = None
+    results_dir = None
+    _semantic_target_shape = None
 
     def init_metrics(self, model):
         """Initialize metrics with model class names.
@@ -63,12 +50,10 @@ class SemanticSegmentationValidator(DetectionValidator):
         self.metrics = SemanticMetrics(names=self.names)
         self.seen = 0
         self.dataset = getattr(self.dataloader, "dataset", None)
-        labels = getattr(self.dataset, "labels", []) if self.dataset is not None else []
-        self.image_shapes = {lb["im_file"]: tuple(lb["shape"]) for lb in labels if "im_file" in lb and "shape" in lb}
         self.results_dir = None
         if self.args.save_json:
             self.results_dir = self.save_dir / "results"
-            self.results_dir.mkdir(parents=True, exist_ok=True)
+            self.mask_root = os.path.commonpath([self._driveless(f).parent for f in self.dataset.im_files])
         cm_nc = self.metrics.cm_nc
         if cm_nc == 2 and len(self.names) == 1:  # binary segmentation, expand to include background
             cm_names = {0: "background", 1: next(iter(self.names.values()))}
@@ -77,8 +62,8 @@ class SemanticSegmentationValidator(DetectionValidator):
             cm_names = {i: base[i] for i in range(cm_nc)}
         self.confusion_matrix = ConfusionMatrix(names=cm_names, task="semantic")
 
-    def preprocess(self, batch):
-        """Preprocess a batch of images and masks.
+    def preprocess_targets(self, batch):
+        """Move semantic targets to the device and retain their shape.
 
         Args:
             batch (dict): Batch data containing images and masks.
@@ -86,7 +71,7 @@ class SemanticSegmentationValidator(DetectionValidator):
         Returns:
             (dict): Preprocessed batch.
         """
-        batch = super().preprocess(batch)
+        batch = super().preprocess_targets(batch)
         batch["semantic_mask"] = batch["semantic_mask"].to(self.device, dtype=torch.int32)
         self._semantic_target_shape = tuple(batch["semantic_mask"].shape[-2:])
         return batch
@@ -109,8 +94,12 @@ class SemanticSegmentationValidator(DetectionValidator):
             return preds.to(torch.int32)
         pred_hw = preds.shape[2:]
         if pred_hw[0] != self._semantic_target_shape[0] or pred_hw[1] != self._semantic_target_shape[1]:
-            preds = F.interpolate(preds, size=self._semantic_target_shape, mode="bilinear", align_corners=False)
-        return preds.argmax(dim=1).to(torch.int32) if self.nc > 1 else preds.gt(0).squeeze(1).to(torch.int32)
+            # Contiguous: channels_last logits upsample and argmax about 3x slower on CUDA, while CPU keeps its layout
+            preds = preds if preds.device.type == "cpu" else preds.contiguous()
+            preds = interpolate_bilinear(preds, self._semantic_target_shape)
+        if self.nc > 1:  # CPU argmax over a non-innermost dim runs as a per-output loop; max(dim) streams
+            return (preds.max(dim=1).indices if preds.device.type == "cpu" else preds.argmax(dim=1)).to(torch.int32)
+        return preds.gt(0).squeeze(1).to(torch.int32)
 
     def update_metrics(self, preds, batch):
         """Update metrics with predictions and ground truth.
@@ -134,6 +123,7 @@ class SemanticSegmentationValidator(DetectionValidator):
         dist.reduce(self.metrics.matrix, dst=0, op=dist.ReduceOp.SUM)
         # Gather nt_per_image across ranks
         if RANK == 0:
+            self.seen = self.num_images
             gathered_nt = [None] * dist.get_world_size()
             dist.gather_object(self.metrics.nt_per_image, gathered_nt, dst=0)
             self.metrics.nt_per_image = np.sum(gathered_nt, axis=0)
@@ -141,21 +131,24 @@ class SemanticSegmentationValidator(DetectionValidator):
             dist.gather_object(self.metrics.nt_per_image, None, dst=0)
 
     def save_pred_masks(self, preds: torch.Tensor, batch: dict[str, Any]) -> None:
-        """Save semantic predictions as single-channel PNG masks."""
+        """Save semantic predictions as single-channel PNG masks at the original image size.
+
+        Each mask keeps its image's path relative to the common parent directory of all validation images, so
+        `images/val/a/1.jpg` and `images/val/b/1.jpg` are saved as `results/a/1.png` and `results/b/1.png`. Masks use
+        the original dataset label IDs when the dataset defines `label_mapping`.
+        """
         if self.results_dir is None:
             return
         im_files = batch.get("im_file", [])
         if not im_files:
             return
-        preds = preds.cpu().numpy()
-        if isinstance(self.dataset, SemanticDataset) and self.dataset.label_mapping:
-            preds = self.dataset.convert_label(preds, inverse=True)
-        preds = preds.astype(np.uint8, copy=False)
-        for pred, im_file in zip(preds, im_files):
-            orig_shape = self.image_shapes.get(im_file)
-            if orig_shape and pred.shape != orig_shape:
-                pred = cv2.resize(pred, (orig_shape[1], orig_shape[0]), interpolation=cv2.INTER_NEAREST)
-            save_path = self.results_dir / Path(im_file).with_suffix(".png").name
+        for pred, im_file, ori_shape, ratio_pad in zip(preds, im_files, batch["ori_shape"], batch["ratio_pad"]):
+            pred = ops.scale_masks(pred[None, None].float(), ori_shape, ratio_pad=ratio_pad, mode="nearest")
+            pred = pred[0, 0].byte().cpu().numpy()
+            if isinstance(self.dataset, SemanticDataset) and self.dataset.label_mapping:
+                pred = self.dataset.convert_label(pred, inverse=True)
+            save_path = self.results_dir / self._driveless(im_file).relative_to(self.mask_root).with_suffix(".png")
+            save_path.parent.mkdir(parents=True, exist_ok=True)
             Image.fromarray(pred).save(save_path)
 
     def get_stats(self):
@@ -184,17 +177,13 @@ class SemanticSegmentationValidator(DetectionValidator):
         if self.args.save_json and self.results_dir is not None:
             LOGGER.info(f"Semantic prediction masks saved to {self.results_dir}")
 
-    def get_dataset(self):
-        """Parse the dataset YAML and add background metadata for polygon labels when required."""
-        return add_polygon_background(super().get_dataset())
-
     def plot_predictions(self, batch, preds, ni):
         """Plot predicted semantic masks on input images."""
-        plot_images(
+        self._plot_images(
             images=batch["img"],
             labels={"semantic_mask": preds},
             paths=batch["im_file"],
             fname=self.save_dir / f"val_batch{ni}_pred.jpg",
             names=self.names,
-            on_plot=self.on_plot,
+            class_colors=self.data.get("colors"),
         )

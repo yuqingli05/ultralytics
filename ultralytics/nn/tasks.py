@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import pickle
 import re
 import threading
 from copy import deepcopy
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -88,12 +90,15 @@ from ultralytics.utils import (
     colorstr,
     emojis,
 )
-from ultralytics.utils.checks import REMOTE_FILE_PREFIXES, check_file, check_requirements, check_suffix, check_yaml
+from ultralytics.utils.checks import REMOTE_FILE_PREFIXES, check_file, check_suffix, check_yaml
 from ultralytics.utils.loss import (
     DepthLoss26,
     E2ELoss,
     PoseLoss26,
+    SegmentLoss26,
     SemanticSegmentationLoss,
+    TVPDetectLoss,
+    TVPSegmentLoss,
     v8ClassificationLoss,
     v8DetectionLoss,
     v8OBBLoss,
@@ -103,13 +108,14 @@ from ultralytics.utils.loss import (
 from ultralytics.utils.ops import make_divisible
 from ultralytics.utils.patches import torch_load
 from ultralytics.utils.torch_utils import (
+    _profile_flops,
     fuse_conv_and_bn,
     fuse_deconv_and_bn,
+    get_num_params,
     initialize_weights,
     intersect_dicts,
     is_qat,
     model_info,
-    restore_qat,
     scale_img,
     smart_inference_mode,
     time_sync,
@@ -136,8 +142,8 @@ class BaseModel(torch.nn.Module):
         loss: Compute loss for training.
 
     Examples:
-        Create a BaseModel instance
-        >>> model = BaseModel()
+        Use BaseModel functionality through a subclass
+        >>> model = DetectionModel("yolo26n.yaml")
         >>> model.info()  # Display model information
     """
 
@@ -152,7 +158,8 @@ class BaseModel(torch.nn.Module):
             **kwargs (Any): Arbitrary keyword arguments.
 
         Returns:
-            (torch.Tensor): Loss if x is a dict (training), or network predictions (inference).
+            (Any): Loss tuple from `loss()` if x is a dict (training), or network predictions from `predict()`
+                (inference).
         """
         if isinstance(x, dict):  # for cases of training and validating while training.
             return self.loss(x, *args, **kwargs)
@@ -165,49 +172,55 @@ class BaseModel(torch.nn.Module):
             x (torch.Tensor): The input tensor to the model.
             profile (bool): Print the computation time of each layer if True.
             augment (bool): Augment image during prediction.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list | int, optional): A list of layer indices to return embeddings from, or an int n to return the
+                first n Detect head input feature maps (finest first) after the predictions.
 
         Returns:
-            (torch.Tensor): The last output of the model.
+            (torch.Tensor | tuple[torch.Tensor, ...]): The last output of the model, per-image embedding vectors if
+                `embed` is a list, or the outputs followed by n feature maps if `embed` is an int.
         """
         if augment:
-            return self._predict_augment(x)
+            return self._predict_augment(x, embed if isinstance(embed, int) else None)
         return self._predict_once(x, profile, embed)
 
-    def _predict_once(self, x, profile=False, embed=None):
+    def _predict_once(self, x, profile=False, embed=None, run_layer=None):
         """Perform a forward pass through the network.
 
         Args:
             x (torch.Tensor): The input tensor to the model.
             profile (bool): Print the computation time of each layer if True.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list | int, optional): A list of layer indices to return embeddings from, or an int n to return the
+                first n Detect head input feature maps (finest first) after the predictions.
+            run_layer (Callable, optional): Custom `(module, x) -> out` executor for task-specific heads/layers.
 
         Returns:
-            (torch.Tensor): The last output of the model.
+            (torch.Tensor | tuple[torch.Tensor, ...]): The last output of the model, per-image embedding vectors if
+                `embed` is a list, or the outputs followed by n feature maps if `embed` is an int.
         """
         y, dt, embeddings = [], [], []  # outputs
-        embed = frozenset(embed) if embed else {-1}
+        n = embed if isinstance(embed, int) else 0
+        embed = frozenset(range(len(self.model))[i] for i in embed) if embed and not n else {-1}
         max_idx = max(embed)
         for m in self.model:
             if m.f != -1:  # if not from previous layer
                 x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]  # from earlier layers
             if profile:
                 self._profile_one_layer(m, x, dt)
-            x = m(x)  # run
+            x = run_layer(m, x) if run_layer else m(x)  # run
             y.append(x if m.i in self.save else None)  # save output
             if m.i in embed:
                 embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))  # flatten
                 if m.i == max_idx:
                     return torch.unbind(torch.cat(embeddings, 1), dim=0)
-        return x
+        return (*(x if isinstance(x, tuple) else (x,)), *(y[j] for j in m.f[:n])) if n else x
 
-    def _predict_augment(self, x):
+    def _predict_augment(self, x, embed=None):
         """Perform augmentations on input image x and return augmented inference."""
         LOGGER.warning(
             f"{self.__class__.__name__} does not support 'augment=True' prediction. "
             f"Reverting to single-scale prediction."
         )
-        return self._predict_once(x)
+        return self._predict_once(x, embed=embed)
 
     def _profile_one_layer(self, m, x, dt):
         """Profile the computation time and FLOPs of a single layer of the model on a given input.
@@ -217,13 +230,8 @@ class BaseModel(torch.nn.Module):
             x (torch.Tensor): The input data to the layer.
             dt (list): A list to store the computation time of the layer.
         """
-        try:
-            import thop
-        except ImportError:
-            thop = None  # conda support without 'ultralytics-thop' installed
-
         c = m == self.model[-1] and isinstance(x, list)  # is final layer list, copy input as inplace fix
-        flops = thop.profile(m, inputs=[x.copy() if c else x], verbose=False)[0] / 1e9 * 2 if thop else 0
+        _, flops = _profile_flops(m, x.copy() if c else x)
         device = next(self.parameters()).device
         t = time_sync(device)
         for _ in range(10):
@@ -243,12 +251,14 @@ class BaseModel(torch.nn.Module):
             imgsz (int | list): Input image size used for FLOPs calculation.
 
         Returns:
-            (torch.nn.Module): The fused model is returned.
+            (BaseModel): The fused model.
         """
-        if is_qat(self):  # fusing rewrites conv weights, invalidating the ranges calibrated for the unfused ones
-            return self
+        # QAT rounds the weights of each branch separately, so its branches stay as trained instead of being merged
+        skip = (Conv2, RepConv, RepVGGDW) if is_qat(self) else ()
         if not self.is_fused():
             for m in self.model.modules():
+                if isinstance(m, skip):
+                    continue
                 if isinstance(m, (Conv, Conv2, DWConv)) and hasattr(m, "bn"):
                     if isinstance(m, Conv2):
                         m.fuse_convs()
@@ -286,7 +296,10 @@ class BaseModel(torch.nn.Module):
         Args:
             detailed (bool): If True, prints out detailed information about the model.
             verbose (bool): If True, prints out the model information.
-            imgsz (int): The size of the image used for computing model information.
+            imgsz (int | list): The size of the image used for computing model information.
+
+        Returns:
+            (tuple | None): Number of layers, parameters, gradients, and GFLOPs, or None if `verbose` is False.
         """
         return model_info(self, detailed=detailed, verbose=verbose, imgsz=imgsz)
 
@@ -307,10 +320,22 @@ class BaseModel(torch.nn.Module):
             m.stride = fn(m.stride)
             m.anchors = fn(m.anchors)
             m.strides = fn(m.strides)
+        elif isinstance(m, RTDETRDecoder):
+            m.anchors = fn(m.anchors)
+            m.valid_mask = fn(m.valid_mask)
+        elif isinstance(m, SemanticSegment):
+            m.stride = fn(m.stride)
+        for attr in ("txt_feats", "pe"):  # WorldModel / YOLOEModel cached prompt embeddings
+            if isinstance(t := getattr(self, attr, None), torch.Tensor):
+                setattr(self, attr, fn(t))
         return self
 
     def load(self, weights, verbose=True):
         """Load weights into the model.
+
+        A first convolution whose input channel count differs from the source is filled from the source filters, summed
+        for a single-channel model. When every tensor transfers, a YAML-built model with placeholder class names takes
+        the source model's names.
 
         Args:
             weights (dict | torch.nn.Module): The pre-trained weights to be loaded.
@@ -318,6 +343,33 @@ class BaseModel(torch.nn.Module):
         """
         model = (weights.get("ema") or weights["model"]) if isinstance(weights, dict) else weights  # ema first
         csd = model.float().state_dict()  # checkpoint state_dict as FP32
+        for k in csd.keys() - self.state_dict().keys():  # YOLO12 weights have biases that BatchNorm can absorb
+            bn = k.replace("conv.bias", "bn.running_mean")
+            if bn != k and bn in csd:
+                csd[bn] = csd[bn] - csd[k]
+        # Detect cls branch width (c3) depends on nc, so rebuild it at the source width to transfer its hidden layers,
+        # but only when the head input widths match, since a branch from another model scale cannot run on this neck
+        head, src_head = self.model[-1], getattr(model, "model", [None])[-1]
+        if (
+            isinstance(head, Detect)
+            and isinstance(src_head, Detect)
+            and not (self.is_fused() or model.is_fused())
+            and [m[0].conv.in_channels for m in head.cv2] == [m[0].conv.in_channels for m in src_head.cv2]
+        ):
+            for attr in ("cv3", "one2one_cv3"):
+                dst, src = getattr(head, attr, None), getattr(src_head, attr, None)
+                if dst is not None and src is not None and dst[0][-1].in_channels != src[0][-1].in_channels:
+                    src = deepcopy(src)
+                    for m in src.modules():
+                        if type(m).__name__ == "QuantConv2d":  # from a QAT checkpoint, a new run starts in float
+                            m.__class__ = nn.Conv2d
+                    for s, d in zip(src, dst):
+                        if s[-1].out_channels != d[-1].out_channels:  # new class count
+                            s[-1] = nn.Conv2d(s[-1].in_channels, d[-1].out_channels, 1)
+                        for sp, dp in zip(s.parameters(), d.parameters()):
+                            sp.requires_grad_(dp.requires_grad)
+                    setattr(head, attr, src.to(dst[0][-1].weight.device, dst[0][-1].weight.dtype).train(dst.training))
+                    head.bias_init()
 
         # Remap classification head rows by class-name when nc differs (e.g. Obj365 -> COCO fine-tune)
         cls_remapped = self._remap_cls_by_names(csd, model, verbose=verbose)
@@ -325,21 +377,42 @@ class BaseModel(torch.nn.Module):
         updated_csd = intersect_dicts(csd, self.state_dict())  # intersect
         self.load_state_dict(updated_csd, strict=False)  # load
         len_updated_csd = len(updated_csd) + cls_remapped
-        first_conv = "model.0.conv.weight"  # hard-coded to yolo models for now
-        # mostly used to boost multi-channel training
-        state_dict = self.state_dict()
-        if first_conv not in updated_csd and first_conv in state_dict:
-            c1, c2, h, w = state_dict[first_conv].shape
-            cc1, cc2, ch, cw = csd[first_conv].shape
-            if ch == h and cw == w:
-                c1, c2 = min(c1, cc1), min(c2, cc2)
-                state_dict[first_conv][:c1, :c2] = csd[first_conv][:c1, :c2]
-                len_updated_csd += 1
+        first_conv = "model.0.conv.weight"  # hard-coded to yolo models, mostly used to boost multi-channel training
+        w, src = self.state_dict().get(first_conv), csd.get(first_conv)
+        if first_conv not in updated_csd and w is not None and src is not None and w.shape[2:] == src.shape[2:]:
+            c1, c2 = min(len(w), len(src)), min(w.shape[1], src.shape[1])
+            w[:c1, :c2] = src[:c1].sum(1, keepdim=True) if c2 == 1 else src[:c1, :c2]  # gray input sums RGB filters
+            len_updated_csd += 1
+        if len_updated_csd == len(self.state_dict()) and not hasattr(self, "set_classes"):  # World/YOLOE use embeddings
+            names = getattr(model, "names", {})
+            if getattr(self, "names", None) == {i: str(i) for i in range(len(names))}:  # YAML placeholder names
+                self.names = dict(names)
         self.pt_path = getattr(model, "pt_path", None)  # provenance follows the weights selected above
+        self.ckpt_max_det = _checkpoint_max_det(weights, model)
         if verbose:
             LOGGER.info(f"Transferred {len_updated_csd}/{len(self.model.state_dict())} items from pretrained weights")
             if getattr(model, "is_fused", lambda: False)() and not self.is_fused():
                 LOGGER.warning("Pretrained weights are fused for inference; train from the unfused checkpoint instead.")
+
+    def _cls_remap_keys(self, state_dict: dict[str, torch.Tensor], tgt_nc: int) -> set[str]:
+        """Return state_dict keys of class-logit tensors eligible for name-based remapping."""
+        cls_keys = set()
+        for name, m in self.named_modules():
+            if isinstance(m, Detect):
+                branches = {
+                    f"{attr}.{i}": seq
+                    for attr in ("cv3", "one2one_cv3")
+                    for i, seq in enumerate(getattr(m, attr, None) or ())
+                }
+                branches["proto.semseg"] = getattr(getattr(m, "proto", None), "semseg", None)
+            elif isinstance(m, SemanticSegment):
+                branches = {"classifier": m.classifier, "aux_head": m.aux_head}
+            else:
+                continue
+            for prefix, seq in branches.items():
+                if seq is not None and getattr(seq[-1], "out_channels", None) == tgt_nc:
+                    cls_keys.update(f"{name}.{prefix}.{len(seq) - 1}.{p}" for p in ("weight", "bias"))
+        return cls_keys
 
     def _remap_cls_by_names(self, csd: dict[str, torch.Tensor], src_model: torch.nn.Module, verbose: bool = True):
         """Remap pretrained classification head rows to current class order by name.
@@ -352,7 +425,7 @@ class BaseModel(torch.nn.Module):
 
         Args:
             csd (dict): Pretrained checkpoint state_dict (will be mutated).
-            src_model (torch.nn.Module): Pretrained module, used to read `.names` and `.nc`.
+            src_model (torch.nn.Module): Pretrained module, used to read `.names`.
             verbose (bool): Log mapping summary.
 
         Returns:
@@ -380,23 +453,12 @@ class BaseModel(torch.nn.Module):
 
         valid = idx >= 0
         state_dict = self.state_dict()
-        # Exact class-logit conv weight/bias keys from the detection head(s) — restricting to these avoids
-        # class-ordering tensors that merely share the nc dimension (backbone blocks, box/mask/pose branches).
-        cls_keys = {
-            f"{name}.{attr}.{i}.{len(seq) - 1}.{p}"
-            for name, m in self.named_modules()
-            if isinstance(m, Detect)
-            for attr in ("cv3", "one2one_cv3")
-            for i, seq in enumerate(getattr(m, attr, ()))
-            if getattr(seq[-1], "out_channels", None) == tgt_nc
-            for p in ("weight", "bias")
-        }
         remapped = 0
-        for k in cls_keys & csd.keys():
+        for k in self._cls_remap_keys(state_dict, tgt_nc) & csd.keys():
             v_src, v_tgt = csd[k], state_dict[k]
-            if v_src.shape[1:] != v_tgt.shape[1:]:  # cls-conv weight input width (c3) differs across nc; copy bias only
+            if v_src.ndim != v_tgt.ndim or v_src.shape[1:] != v_tgt.shape[1:]:
                 continue
-            v_tgt[valid] = v_src[idx[valid]].to(v_tgt.dtype)
+            v_tgt[valid] = v_src[idx[valid]].to(v_tgt)
             csd.pop(k)  # prevent intersect_dicts from copying these rows in the wrong (source) order
             remapped += 1
         if verbose and remapped:
@@ -409,6 +471,10 @@ class BaseModel(torch.nn.Module):
         Args:
             batch (dict): Batch to compute loss on.
             preds (torch.Tensor | list[torch.Tensor], optional): Predictions.
+
+        Returns:
+            loss (torch.Tensor): Loss tensor for backpropagation.
+            loss_items (dict[str, torch.Tensor]): Detached loss components, as returned by the criterion.
         """
         if getattr(self, "criterion", None) is None:
             self.criterion = self.init_criterion()
@@ -533,29 +599,31 @@ class DetectionModel(BaseModel):
                 continue
             setattr(head, k, v)
 
-    def _predict_augment(self, x):
+    def _predict_augment(self, x, embed=None):
         """Perform augmentations on input image x and return augmented inference and train outputs.
 
         Args:
             x (torch.Tensor): Input image tensor.
+            embed (int, optional): Number of Detect head input feature maps of the unaugmented image to append.
 
         Returns:
-            (tuple[torch.Tensor, None]): Augmented inference output and None for train output.
+            (tuple): Augmented inference output and None for train output, followed by any `embed` feature maps.
         """
         if getattr(self, "end2end", False) or type(self.model[-1]) is not Detect:
             LOGGER.warning("Model does not support 'augment=True', reverting to single-scale prediction.")
-            return self._predict_once(x)
+            return self._predict_once(x, embed=embed)
         img_size = x.shape[-2:]  # height, width
         s = [1, 0.83, 0.67]  # scales
         f = [None, 3, None]  # flips (2-ud, 3-lr)
-        y = []  # outputs
+        y, maps = [], []  # outputs
         for si, fi in zip(s, f):
             xi = scale_img(x.flip(fi) if fi else x, si, gs=int(self.stride.max()))
-            yi = super().predict(xi)[0]  # forward
+            yi, _, *m = super().predict(xi, embed=None if y else embed)  # forward, the first is the unaugmented image
+            maps += m
             yi = self._descale_pred(yi, fi, si, img_size)
             y.append(yi)
         y = self._clip_augmented(y)  # clip augmented tails
-        return torch.cat(y, -1), None  # augmented inference, train
+        return (torch.cat(y, -1), None, *maps)  # augmented inference, train
 
     @staticmethod
     def _descale_pred(p, flips, scale, img_size, dim=1):
@@ -571,7 +639,7 @@ class DetectionModel(BaseModel):
         Returns:
             (torch.Tensor): De-scaled predictions.
         """
-        p[:, :4] /= scale  # de-scale
+        p[:, :4].div_(scale)  # de-scale
         x, y, wh, cls = p.split((1, 1, 2, p.shape[dim] - 4), dim)
         if flips == 2:
             y = img_size[0] - y  # de-flip ud
@@ -663,11 +731,8 @@ class SegmentationModel(DetectionModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the SegmentationModel."""
-        return (
-            E2ELoss(self, v8SegmentationLoss)
-            if getattr(self.model[-1], "one2one_cv2", None) is not None
-            else v8SegmentationLoss(self)
-        )
+        loss = SegmentLoss26 if isinstance(self.model[-1], Segment26) else v8SegmentationLoss
+        return E2ELoss(self, loss) if getattr(self.model[-1], "one2one_cv2", None) is not None else loss(self)
 
 
 class SemanticSegmentationModel(BaseModel):
@@ -705,7 +770,7 @@ class SemanticSegmentationModel(BaseModel):
         if isinstance(m, SemanticSegment):
             s = 256
             self.model.eval()
-            m.training = True  # get training output (stride-4)
+            m.training = True  # get training output (stride-8)
             min_h = [s]
 
             def _record(_m, _inp, out, _h=min_h):
@@ -732,14 +797,6 @@ class SemanticSegmentationModel(BaseModel):
     def init_criterion(self):
         """Initialize the loss criterion for semantic segmentation."""
         return SemanticSegmentationLoss(self)
-
-    def _apply(self, fn):
-        """Apply a function to all tensors in the model."""
-        super()._apply(fn)
-        m = self.model[-1]
-        if isinstance(m, SemanticSegment):
-            m.stride = fn(m.stride)
-        return self
 
 
 class PoseModel(DetectionModel):
@@ -768,7 +825,7 @@ class PoseModel(DetectionModel):
             cfg (str | dict): Model configuration file path or dictionary.
             ch (int): Number of input channels.
             nc (int, optional): Number of classes.
-            data_kpt_shape (tuple): Shape of keypoints data.
+            data_kpt_shape (tuple): Keypoint shape (num_keypoints, num_dims) that overrides the YAML `kpt_shape` if set.
             verbose (bool): Whether to display model information.
         """
         if not isinstance(cfg, dict):
@@ -777,6 +834,7 @@ class PoseModel(DetectionModel):
             LOGGER.info(f"Overriding model.yaml kpt_shape={cfg['kpt_shape']} with kpt_shape={data_kpt_shape}")
             cfg["kpt_shape"] = data_kpt_shape
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
+        self.kpt_shape = cfg["kpt_shape"]
 
     def init_criterion(self):
         """Initialize the loss criterion for the PoseModel."""
@@ -796,7 +854,14 @@ class DepthModel(DetectionModel):
     """
 
     def __init__(self, cfg="yolo26n-depth.yaml", ch=3, nc=None, verbose=True):
-        """Initialize YOLO Depth model."""
+        """Initialize YOLO Depth model.
+
+        Args:
+            cfg (str | dict): Model configuration file path or dictionary.
+            ch (int): Number of input channels.
+            nc (int, optional): Number of classes.
+            verbose (bool): Whether to display model information.
+        """
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
 
     def init_criterion(self):
@@ -852,26 +917,27 @@ class ClassificationModel(BaseModel):
         self.yaml = cfg if isinstance(cfg, dict) else yaml_model_load(cfg)  # cfg dict
 
         # Define model
-        ch = self.yaml["channels"] = self.yaml.get("channels", ch)  # input channels
-        if nc and nc != self.yaml["nc"]:
-            LOGGER.info(f"Overriding model.yaml nc={self.yaml['nc']} with nc={nc}")
+        self.yaml["channels"] = ch  # input channels
+        if nc and nc != self.yaml.get("nc"):
+            LOGGER.info(f"Overriding model.yaml nc={self.yaml.get('nc')} with nc={nc}")
             self.yaml["nc"] = nc  # override YAML value
         elif not nc and not self.yaml.get("nc", None):
             raise ValueError("nc not specified. Must specify nc in model.yaml or function arguments.")
         self.model, self.save = parse_model(deepcopy(self.yaml), ch=ch, verbose=verbose)  # model, savelist
         self.stride = torch.Tensor([1])  # no stride constraints
         self.names = {i: f"{i}" for i in range(self.yaml["nc"])}  # default names dict
-        self.info()
+        self.info(verbose=verbose)
 
     @staticmethod
     def reshape_outputs(model, nc):
-        """Update a TorchVision classification model to class count 'nc' if required.
+        """Update a YOLO or TorchVision classification model to class count 'nc' if required.
 
         Args:
             model (torch.nn.Module): Model to update.
             nc (int): New number of classes.
         """
-        name, m = list((model.model if hasattr(model, "model") else model).named_children())[-1]  # last module
+        model = model.model if hasattr(model, "model") else model
+        name, m = list(model.named_children())[-1]  # last module
         if isinstance(m, Classify):  # YOLO Classify() head
             if m.linear.out_features != nc:
                 m.linear = torch.nn.Linear(m.linear.in_features, nc)
@@ -893,14 +959,14 @@ class ClassificationModel(BaseModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the ClassificationModel."""
-        return v8ClassificationLoss()
+        return v8ClassificationLoss(self)
 
 
 class RTDETRDetectionModel(DetectionModel):
-    """RTDETR (Real-time DEtection and Tracking using Transformers) Detection Model class.
+    """RTDETR (Real-Time DEtection TRansformer) Detection Model class.
 
     This class is responsible for constructing the RTDETR architecture, defining loss functions, and facilitating both
-    the training and inference processes. RTDETR is an object detection and tracking model that extends from the
+    the training and inference processes. RTDETR is a transformer-based object detection model that extends from the
     DetectionModel base class.
 
     Attributes:
@@ -930,76 +996,15 @@ class RTDETRDetectionModel(DetectionModel):
         """
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
 
-    def _remap_cls_by_names(self, csd: dict[str, torch.Tensor], src_model: torch.nn.Module, verbose: bool = True):
-        """Remap RT-DETR decoder cls-head rows by class name.
-
-        Overrides BaseModel's YOLO-specific implementation: RT-DETR's classification tensors live under
-        `score_head` and `class_embed` inside `RTDETRDecoder` rather than `Detect.cv3`. All of them are
-        row-per-class, including the training-only `denoising_class_embed` embedding, so matched class rows
-        transfer even when source and target `nc` differ; any residual shape mismatch is dropped by
-        `intersect_dicts`.
-
-        Args:
-            csd (dict): Pretrained checkpoint state_dict (will be mutated).
-            src_model (torch.nn.Module): Pretrained module, used to read `.names`.
-            verbose (bool): Log mapping summary.
-
-        Returns:
-            (int): Number of cls tensors remapped (counted toward "Transferred" log line).
-        """
-        src_names = getattr(src_model, "names", None)
-        tgt_names = getattr(self, "names", None)
-        if not (isinstance(src_names, dict) and isinstance(tgt_names, dict)):
-            return 0
-        # Skip default placeholder names {0:"0", 1:"1", ...} (also catches empty dicts)
-        if any(all(str(k) == str(v) for k, v in n.items()) for n in (src_names, tgt_names)):
-            return 0
-
-        src_lookup = {str(v).strip().lower(): k for k, v in src_names.items()}
-        tgt_nc = len(tgt_names)
-        idx = torch.tensor(
-            [src_lookup.get(str(tgt_names[k]).strip().lower(), -1) for k in range(tgt_nc)], dtype=torch.long
-        )
-        n_match = int((idx >= 0).sum())
-        # Skip if nothing matches, or class names already share order and count (intersect_dicts handles it directly)
-        if n_match == 0 or (len(src_names) == tgt_nc and torch.equal(idx, torch.arange(tgt_nc))):
-            return 0
-
-        valid = idx >= 0
-        state_dict = self.state_dict()
-        cls_keys = {k for k in csd if ("score_head" in k or "class_embed" in k) and k in state_dict}
-        remapped = 0
-        for k in cls_keys:
-            v_src, v_tgt = csd[k], state_dict[k]
-            if v_src.ndim != v_tgt.ndim or v_src.shape[1:] != v_tgt.shape[1:]:
-                continue
-            v_tgt[valid] = v_src[idx[valid]].to(v_tgt.dtype)
-            csd.pop(k)  # prevent intersect_dicts from copying these rows in the wrong (source) order
-            remapped += 1
-        if verbose and remapped:
-            LOGGER.info(f"Remapped {n_match}/{tgt_nc} decoder cls head rows from pretrained weights by class name")
-        return remapped
-
-    def _apply(self, fn):
-        """Apply a function to all tensors in the model, including decoder anchors and valid mask.
-
-        Args:
-            fn (function): The function to apply to the model.
-
-        Returns:
-            (RTDETRDetectionModel): An updated RTDETRDetectionModel object.
-        """
-        super()._apply(fn)
-        m = self.model[-1]
-        m.anchors = fn(m.anchors)
-        m.valid_mask = fn(m.valid_mask)
-        return self
+    def _cls_remap_keys(self, state_dict: dict[str, torch.Tensor], tgt_nc: int) -> set[str]:
+        """Return RT-DETR decoder classification and denoising class-embedding state_dict keys."""
+        return {k for k in state_dict if "score_head" in k or "class_embed" in k}
 
     def init_criterion(self):
         """Initialize the loss criterion for the RTDETRDetectionModel."""
         from ultralytics.models.utils.loss import RTDETRDetectionLoss
 
-        return RTDETRDetectionLoss(nc=self.nc, use_vfl=True)
+        return RTDETRDetectionLoss(nc=getattr(self, "nc", self.model[-1].nc), use_vfl=True)
 
     def loss(self, batch, preds=None):
         """Compute the loss for the given batch of data.
@@ -1009,17 +1014,17 @@ class RTDETRDetectionModel(DetectionModel):
             preds (tuple, optional): Precomputed model predictions.
 
         Returns:
-            (torch.Tensor): Total loss value.
-            (dict): Main three losses in a dict.
+            loss (torch.Tensor): Total loss value.
+            loss_items (dict): Main three detached losses in a dict.
         """
-        if not hasattr(self, "criterion"):
+        if getattr(self, "criterion", None) is None:
             self.criterion = self.init_criterion()
 
         img = batch["img"]
         # NOTE: preprocess gt_bbox and gt_labels to list.
         bs = img.shape[0]
         batch_idx = batch["batch_idx"]
-        gt_groups = [(batch_idx == i).sum().item() for i in range(bs)]
+        gt_groups = torch.bincount(batch_idx.to("cpu", dtype=torch.long).view(-1), minlength=bs).tolist()
         targets = {
             "cls": batch["cls"].to(img.device, dtype=torch.long).view(-1),
             "bboxes": batch["bboxes"].to(device=img.device),
@@ -1055,30 +1060,15 @@ class RTDETRDetectionModel(DetectionModel):
         Args:
             x (torch.Tensor): The input tensor.
             profile (bool): If True, profile the computation time for each layer.
-            batch (dict, optional): Ground truth data for evaluation.
-            augment (bool): If True, perform data augmentation during inference.
+            batch (dict, optional): Ground truth targets passed to the decoder head for denoising during training.
+            augment (bool): Unused, accepted for API compatibility.
             embed (list, optional): A list of layer indices to return embeddings from.
 
         Returns:
-            (torch.Tensor): Model's output tensor.
+            (torch.Tensor | tuple): Decoder head output, or per-image embedding vectors if `embed` is given.
         """
-        y, dt, embeddings = [], [], []  # outputs
-        embed = frozenset(embed) if embed else {-1}
-        max_idx = max(embed)
-        for m in self.model[:-1]:  # except the head part
-            if m.f != -1:  # if not from previous layer
-                x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]  # from earlier layers
-            if profile:
-                self._profile_one_layer(m, x, dt)
-            x = m(x)  # run
-            y.append(x if m.i in self.save else None)  # save output
-            if m.i in embed:
-                embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))  # flatten
-                if m.i == max_idx:
-                    return torch.unbind(torch.cat(embeddings, 1), dim=0)
         head = self.model[-1]
-        x = head([y[j] for j in head.f], batch)  # head inference
-        return x
+        return self._predict_once(x, profile, embed, run_layer=lambda m, x: m(x, batch) if m is head else m(x))
 
 
 class WorldModel(DetectionModel):
@@ -1094,7 +1084,7 @@ class WorldModel(DetectionModel):
     Methods:
         __init__: Initialize YOLOv8 world model.
         set_classes: Set classes for offline inference.
-        get_text_pe: Get text positional embeddings.
+        get_text_pe: Get text prompt embeddings.
         predict: Perform forward pass with text features.
         loss: Compute loss with text features.
 
@@ -1118,7 +1108,7 @@ class WorldModel(DetectionModel):
         self.clip_model = None  # CLIP model placeholder
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
 
-    def set_classes(self, text, batch=80, cache_clip_model=True):
+    def set_classes(self, text, batch=80, cache_clip_model=False):
         """Set classes in advance so that model could do offline-inference without clip model.
 
         Args:
@@ -1129,8 +1119,8 @@ class WorldModel(DetectionModel):
         self.txt_feats = self.get_text_pe(text, batch=batch, cache_clip_model=cache_clip_model)
         self.model[-1].nc = len(text)
 
-    def get_text_pe(self, text, batch=80, cache_clip_model=True):
-        """Get text positional embeddings using the CLIP model.
+    def get_text_pe(self, text, batch=80, cache_clip_model=False):
+        """Get text prompt embeddings using the CLIP model.
 
         Args:
             text (list[str]): List of class names.
@@ -1138,19 +1128,9 @@ class WorldModel(DetectionModel):
             cache_clip_model (bool): Whether to cache the CLIP model.
 
         Returns:
-            (torch.Tensor): Text positional embeddings.
+            (torch.Tensor): Text prompt embeddings.
         """
-        from ultralytics.nn.text_model import build_text_model
-
-        device = next(self.model.parameters()).device
-        if not getattr(self, "clip_model", None) and cache_clip_model:
-            # For backwards compatibility of models lacking clip_model attribute
-            self.clip_model = build_text_model("clip:ViT-B/32", device=device)
-        model = self.clip_model if cache_clip_model else build_text_model("clip:ViT-B/32", device=device)
-        text_token = model.tokenize(text)
-        txt_feats = [model.encode_text(token).detach() for token in text_token.split(batch)]
-        txt_feats = txt_feats[0] if len(txt_feats) == 1 else torch.cat(txt_feats, dim=0)
-        return txt_feats.reshape(-1, len(text), txt_feats.shape[-1])
+        return _encode_text_pe(self, text, "clip:ViT-B/32", batch=batch, cache_clip_model=cache_clip_model)
 
     def predict(self, x, profile=False, txt_feats=None, augment=False, embed=None):
         """Perform a forward pass through the model.
@@ -1158,40 +1138,32 @@ class WorldModel(DetectionModel):
         Args:
             x (torch.Tensor): The input tensor.
             profile (bool): If True, profile the computation time for each layer.
-            txt_feats (torch.Tensor, optional): The text features, use it if it's given.
-            augment (bool): If True, perform data augmentation during inference.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            txt_feats (torch.Tensor, optional): Text features to use instead of the cached `self.txt_feats`.
+            augment (bool): Unused, accepted for API compatibility.
+            embed (list | int, optional): A list of layer indices to return embeddings from, or an int n to return the
+                first n Detect head input feature maps (finest first) after the predictions.
 
         Returns:
-            (torch.Tensor): Model's output tensor.
+            (torch.Tensor | tuple): Model output, per-image embedding vectors if `embed` is a list, or the outputs
+                followed by n feature maps if `embed` is an int.
         """
         txt_feats = (self.txt_feats if txt_feats is None else txt_feats).type_as(x)
         if txt_feats.shape[0] != x.shape[0] or self.model[-1].export:
             txt_feats = txt_feats.expand(x.shape[0], -1, -1)
         ori_txt_feats = txt_feats.clone()
-        y, dt, embeddings = [], [], []  # outputs
-        embed = frozenset(embed) if embed else {-1}
-        max_idx = max(embed)
-        for m in self.model:  # except the head part
-            if m.f != -1:  # if not from previous layer
-                x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]  # from earlier layers
-            if profile:
-                self._profile_one_layer(m, x, dt)
-            if isinstance(m, C2fAttn):
-                x = m(x, txt_feats)
-            elif isinstance(m, WorldDetect):
-                x = m(x, ori_txt_feats)
-            elif isinstance(m, ImagePoolingAttn):
-                txt_feats = m(x, txt_feats)
-            else:
-                x = m(x)  # run
 
-            y.append(x if m.i in self.save else None)  # save output
-            if m.i in embed:
-                embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))  # flatten
-                if m.i == max_idx:
-                    return torch.unbind(torch.cat(embeddings, 1), dim=0)
-        return x
+        def _run_layer(m, x):
+            nonlocal txt_feats
+            if isinstance(m, C2fAttn):
+                return m(x, txt_feats)
+            if isinstance(m, WorldDetect):
+                return m(x, ori_txt_feats)
+            if isinstance(m, ImagePoolingAttn):
+                txt_feats = m(x, txt_feats)
+                return x
+            return m(x)
+
+        return self._predict_once(x, profile, embed, run_layer=_run_layer)
 
     def loss(self, batch, preds=None):
         """Compute loss.
@@ -1199,8 +1171,12 @@ class WorldModel(DetectionModel):
         Args:
             batch (dict): Batch to compute loss on.
             preds (torch.Tensor | list[torch.Tensor], optional): Predictions.
+
+        Returns:
+            loss (torch.Tensor): Loss tensor for backpropagation.
+            loss_items (dict[str, torch.Tensor]): Detached loss components, as returned by the criterion.
         """
-        if not hasattr(self, "criterion"):
+        if getattr(self, "criterion", None) is None:
             self.criterion = self.init_criterion()
 
         if preds is None:
@@ -1220,12 +1196,12 @@ class YOLOEModel(DetectionModel):
 
     Methods:
         __init__: Initialize YOLOE model.
-        get_text_pe: Get text positional embeddings.
+        get_text_pe: Get text prompt embeddings.
         get_visual_pe: Get visual embeddings.
         set_vocab: Set vocabulary for prompt-free model.
         get_vocab: Get fused vocabulary layer.
         set_classes: Set classes for offline inference.
-        get_cls_pe: Get class positional embeddings.
+        get_cls_pe: Get class prompt embeddings.
         predict: Perform forward pass with prompts.
         loss: Compute loss with prompts.
 
@@ -1234,6 +1210,8 @@ class YOLOEModel(DetectionModel):
         >>> model = YOLOEModel("yoloe-v8s.yaml", ch=3, nc=80)
         >>> results = model.predict(image_tensor, tpe=text_embeddings)
     """
+
+    _tvp_loss_cls = TVPDetectLoss
 
     def __init__(self, cfg="yoloe-v8s.yaml", ch=3, nc=None, verbose=True):
         """Initialize YOLOE model with given config and parameters.
@@ -1249,7 +1227,7 @@ class YOLOEModel(DetectionModel):
 
     @smart_inference_mode()
     def get_text_pe(self, text, batch=80, cache_clip_model=False, without_reprta=False):
-        """Get text positional embeddings using the CLIP model.
+        """Get text prompt embeddings using the CLIP model.
 
         Args:
             text (list[str]): List of class names.
@@ -1258,26 +1236,12 @@ class YOLOEModel(DetectionModel):
             without_reprta (bool): Whether to return text embeddings without reprta module processing.
 
         Returns:
-            (torch.Tensor): Text positional embeddings in the model's parameter dtype.
+            (torch.Tensor): Text prompt embeddings in the model's parameter dtype.
         """
-        from ultralytics.nn.text_model import build_text_model
-
         assert len(text), f"Expected at least one class name, but got {text}"
-        param = next(self.model.parameters())
-        device = param.device
-        if not getattr(self, "clip_model", None) and cache_clip_model:
-            # For backwards compatibility of models lacking clip_model attribute
-            self.clip_model = build_text_model(getattr(self, "text_model", "mobileclip:blt"), device=device)
-
-        model = (
-            self.clip_model
-            if cache_clip_model
-            else build_text_model(getattr(self, "text_model", "mobileclip:blt"), device=device)
-        )
-        text_token = model.tokenize(text)
-        txt_feats = [model.encode_text(token).detach() for token in text_token.split(batch)]
-        txt_feats = txt_feats[0] if len(txt_feats) == 1 else torch.cat(txt_feats, dim=0)
-        txt_feats = txt_feats.reshape(-1, len(text), txt_feats.shape[-1]).to(param.dtype)  # CLIP always emits float32
+        txt_feats = _encode_text_pe(
+            self, text, getattr(self, "text_model", "mobileclip:blt"), batch=batch, cache_clip_model=cache_clip_model
+        ).to(next(self.model.parameters()).dtype)  # CLIP always emits float32
         if without_reprta:
             return txt_feats
 
@@ -1287,47 +1251,55 @@ class YOLOEModel(DetectionModel):
 
     @smart_inference_mode()
     def get_visual_pe(self, img, visual):
-        """Get visual positional embeddings.
+        """Get visual prompt embeddings.
 
         Args:
             img (torch.Tensor): Input image tensor.
-            visual (torch.Tensor): Visual features.
+            visual (torch.Tensor): Visual prompts, either (B, N, H, W) prompt masks or (B, N, D) embeddings.
 
         Returns:
-            (torch.Tensor): Visual positional embeddings.
+            (torch.Tensor): Visual prompt embeddings.
         """
         return self(img, vpe=visual, return_vpe=True)
 
-    def set_vocab(self, vocab, names):
+    def set_vocab(self, vocab, names, one2one_vocab=None):
         """Set vocabulary for the prompt-free model.
 
         Args:
-            vocab (nn.ModuleList): List of vocabulary items.
+            vocab (nn.ModuleList): One-to-many vocabulary items returned by ``get_vocab`` for ``names``.
             names (list[str]): List of class names.
+            one2one_vocab (nn.ModuleList | None): One-to-one vocabulary items. When provided, both the one-to-many and
+                one-to-one prompt-free heads are built, so the ``nms`` argument keeps selecting between them at
+                inference. When omitted, only the branch selected by ``end2end`` is built, as before.
         """
         assert not self.training
         head = self.model[-1]
         assert isinstance(head, YOLOEDetect)
         names = check_class_names(names)  # validate before the re-parameterization below, which cannot be undone
-        assert len(vocab) == head.nl, f"Expected one vocabulary item per detection level ({head.nl}), got {len(vocab)}."
-
         # Cache anchors for head
         with torch.no_grad():  # a tracked warmup would build a graph through the backbone
             self(next(self.parameters()).new_empty(1, 3, self.args["imgsz"], self.args["imgsz"]))  # warmup
 
-        cv3 = head.one2one_cv3 if head.end2end else head.cv3
-        cv2 = head.one2one_cv2 if head.end2end else head.cv2
-
-        # re-parameterization for prompt-free model
-        self.model[-1].lrpc = nn.ModuleList(
-            LRPCHead(cls, pf[-1], loc[-1], enabled=i != 2) for i, (cls, pf, loc) in enumerate(zip(vocab, cv3, cv2))
-        )
-        for loc_head, cls_head in zip(cv2, cv3):  # the branches lrpc was built from, one2one when end2end
-            assert isinstance(loc_head, nn.Sequential)
-            assert isinstance(cls_head, nn.Sequential)
-            del loc_head[-1]
-            del cls_head[-1]
-        head.fuse()  # LRPC is built for one branch; discard the other before inference can select it.
+        # re-parameterization for prompt-free model, one LRPC head per (vocabulary, loc branch, cls branch)
+        if one2one_vocab is None:  # single vocabulary for the branch end2end selects
+            e2e = "one2one_" if head.end2end else ""
+            branches = {"lrpc": (vocab, getattr(head, f"{e2e}cv2"), getattr(head, f"{e2e}cv3"))}
+        else:
+            branches = {
+                "lrpc": (vocab, head.cv2, head.cv3),
+                "one2one_lrpc": (one2one_vocab, head.one2one_cv2, head.one2one_cv3),
+            }
+        assert all(len(v) == head.nl for v, _, _ in branches.values()), f"Each vocabulary needs {head.nl} items."
+        for name, (v, cv2, cv3) in branches.items():
+            lrpc = (LRPCHead(cls, pf[-1], loc[-1], enabled=i != 2) for i, (cls, pf, loc) in enumerate(zip(v, cv3, cv2)))
+            setattr(head, name, nn.ModuleList(lrpc))
+            for loc_head, cls_head in zip(cv2, cv3):
+                assert isinstance(loc_head, nn.Sequential)
+                assert isinstance(cls_head, nn.Sequential)
+                del loc_head[-1]
+                del cls_head[-1]
+        if one2one_vocab is None:
+            head.fuse()  # LRPC is built for one branch; discard the other before inference can select it.
         self.model[-1].nc = len(names)
         self.names = names
 
@@ -1369,19 +1341,24 @@ class YOLOEModel(DetectionModel):
             "Prompt-free model does not support setting classes. Please try with Text/Visual prompt models."
         )
         assert embeddings.ndim == 3
-        self.names = check_class_names(names)  # validate before any state is written
+        names = check_class_names(names)  # validate before any state is written
+        if self.model[-1].is_fused:  # validators drop "/" synonyms
+            assert {i: n.split("/", 1)[0] for i, n in names.items()} == {
+                i: n.split("/", 1)[0] for i, n in self.names.items()
+            }, "Class embeddings are fused; use an unfused YOLOE model to change classes."
+        self.names = names
         self.pe = embeddings
         self.model[-1].nc = len(names)
 
     def get_cls_pe(self, tpe, vpe):
-        """Get class positional embeddings.
+        """Get class prompt embeddings.
 
         Args:
-            tpe (torch.Tensor | None): Text positional embeddings.
-            vpe (torch.Tensor | None): Visual positional embeddings.
+            tpe (torch.Tensor | None): Text prompt embeddings.
+            vpe (torch.Tensor | None): Visual prompt embeddings.
 
         Returns:
-            (torch.Tensor): Class positional embeddings.
+            (torch.Tensor): Class prompt embeddings.
         """
         all_pe = []
         if tpe is not None:
@@ -1400,42 +1377,33 @@ class YOLOEModel(DetectionModel):
         Args:
             x (torch.Tensor): The input tensor.
             profile (bool): If True, profile the computation time for each layer.
-            tpe (torch.Tensor, optional): Text positional embeddings.
-            augment (bool): If True, perform data augmentation during inference.
-            embed (list, optional): A list of layer indices to return embeddings from.
-            vpe (torch.Tensor, optional): Visual positional embeddings.
-            return_vpe (bool): If True, return visual positional embeddings.
+            tpe (torch.Tensor, optional): Text prompt embeddings.
+            augment (bool): Unused, accepted for API compatibility.
+            embed (list | int, optional): A list of layer indices to return embeddings from, or an int n to return the
+                first n Detect head input feature maps (finest first) after the predictions.
+            vpe (torch.Tensor, optional): Visual prompt embeddings.
+            return_vpe (bool): If True, return visual prompt embeddings.
 
         Returns:
-            (torch.Tensor): Model's output tensor.
+            (torch.Tensor | tuple): Model output, visual prompt embeddings if `return_vpe`, per-image embedding vectors
+                if `embed` is a list, or the outputs followed by n feature maps if `embed` is an int.
         """
-        y, dt, embeddings = [], [], []  # outputs
         b = x.shape[0]
-        embed = frozenset(embed) if embed else {-1}
-        max_idx = max(embed)
-        for m in self.model:  # except the head part
-            if m.f != -1:  # if not from previous layer
-                x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]  # from earlier layers
-            if profile:
-                self._profile_one_layer(m, x, dt)
+
+        def _run_layer(m, x):
+            nonlocal vpe
             if isinstance(m, YOLOEDetect):
                 vpe = m.get_vpe(x, vpe) if vpe is not None else None
                 if return_vpe:
-                    assert vpe is not None
-                    assert not self.training
+                    assert vpe is not None and not self.training
                     return vpe
                 cls_pe = self.get_cls_pe(m.get_tpe(tpe), vpe).type_as(x[0])
                 if cls_pe.shape[0] != b or m.export:
                     cls_pe = cls_pe.expand(b, -1, -1)
                 x.append(cls_pe)  # adding cls embedding
-            x = m(x)  # run
+            return m(x)
 
-            y.append(x if m.i in self.save else None)  # save output
-            if m.i in embed:
-                embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))  # flatten
-                if m.i == max_idx:
-                    return torch.unbind(torch.cat(embeddings, 1), dim=0)
-        return x
+        return self._predict_once(x, profile, embed, run_layer=_run_layer)
 
     def loss(self, batch, preds=None):
         """Compute loss.
@@ -1443,20 +1411,20 @@ class YOLOEModel(DetectionModel):
         Args:
             batch (dict): Batch to compute loss on.
             preds (torch.Tensor | list[torch.Tensor], optional): Predictions.
-        """
-        if not hasattr(self, "criterion"):
-            from ultralytics.utils.loss import TVPDetectLoss
 
-            visual_prompt = batch.get("visuals", None) is not None  # TODO
-            self.criterion = (
-                (
-                    E2ELoss(self, TVPDetectLoss)
+        Returns:
+            loss (torch.Tensor): Loss tensor for backpropagation.
+            loss_items (dict[str, torch.Tensor]): Detached loss components, as returned by the criterion.
+        """
+        if getattr(self, "criterion", None) is None:
+            if batch.get("visuals", None) is not None:
+                self.criterion = (
+                    E2ELoss(self, self._tvp_loss_cls)
                     if getattr(self.model[-1], "one2one_cv2", None) is not None
-                    else TVPDetectLoss(self)
+                    else self._tvp_loss_cls(self)
                 )
-                if visual_prompt
-                else self.init_criterion()
-            )
+            else:
+                self.criterion = self.init_criterion()
         if preds is None:
             preds = self.forward(
                 batch["img"],
@@ -1474,13 +1442,14 @@ class YOLOESegModel(YOLOEModel, SegmentationModel):
 
     Methods:
         __init__: Initialize YOLOE segmentation model.
-        loss: Compute loss with prompts for segmentation.
 
     Examples:
         Initialize a YOLOE segmentation model
         >>> model = YOLOESegModel("yoloe-v8s-seg.yaml", ch=3, nc=80)
         >>> results = model.predict(image_tensor, tpe=text_embeddings)
     """
+
+    _tvp_loss_cls = TVPSegmentLoss
 
     def __init__(self, cfg="yoloe-v8s-seg.yaml", ch=3, nc=None, verbose=True):
         """Initialize YOLOE segmentation model with given config and parameters.
@@ -1492,29 +1461,6 @@ class YOLOESegModel(YOLOEModel, SegmentationModel):
             verbose (bool): Whether to display model information.
         """
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
-
-    def loss(self, batch, preds=None):
-        """Compute loss.
-
-        Args:
-            batch (dict): Batch to compute loss on.
-            preds (torch.Tensor | list[torch.Tensor], optional): Predictions.
-        """
-        if not hasattr(self, "criterion"):
-            from ultralytics.utils.loss import TVPSegmentLoss
-
-            visual_prompt = batch.get("visuals", None) is not None  # TODO
-            self.criterion = (
-                (
-                    E2ELoss(self, TVPSegmentLoss)
-                    if getattr(self.model[-1], "one2one_cv2", None) is not None
-                    else TVPSegmentLoss(self)
-                )
-                if visual_prompt
-                else self.init_criterion()
-            )
-
-        return super().loss(batch, preds)
 
 
 class Ensemble(torch.nn.ModuleList):
@@ -1548,17 +1494,32 @@ class Ensemble(torch.nn.ModuleList):
             profile (bool): Whether to profile the model.
 
         Returns:
-            (torch.Tensor): Concatenated predictions from all models.
-            (None): Always None for ensemble inference.
+            y (torch.Tensor): Predictions from all models concatenated along the anchor dimension.
+            train_out (None): Always None for ensemble inference.
         """
-        y = [module(x, augment, profile)[0] for module in self]
+        y = [module(x, augment=augment, profile=profile)[0] for module in self]
         # y = torch.stack(y).max(0)[0]  # max ensemble
         # y = torch.stack(y).mean(0)  # mean ensemble
-        y = torch.cat(y, 2)  # nms ensemble, y shape(B, HW, C*num_models)
+        y = torch.cat(y, 2)  # nms ensemble, y shape(B, C, HW*num_models)
         return y, None  # inference, train output
 
 
 # Functions ------------------------------------------------------------------------------------------------------------
+
+
+def _encode_text_pe(model, text, variant, batch=80, cache_clip_model=False):
+    """Encode class-name prompts into batched text embeddings, optionally caching the text encoder on `model`."""
+    from ultralytics.nn.text_model import build_text_model
+
+    device = next(model.model.parameters()).device
+    if not getattr(model, "clip_model", None) and cache_clip_model:
+        # For backwards compatibility of models lacking clip_model attribute
+        model.clip_model = build_text_model(variant, device=device)
+    text_model = model.clip_model if cache_clip_model else build_text_model(variant, device=device)
+    text_token = text_model.tokenize(text)
+    txt_feats = [text_model.encode_text(token).detach() for token in text_token.split(batch)]
+    txt_feats = txt_feats[0] if len(txt_feats) == 1 else torch.cat(txt_feats, dim=0)
+    return txt_feats.reshape(-1, len(text), txt_feats.shape[-1])
 
 
 _temporary_modules_lock = threading.RLock()
@@ -1578,8 +1539,8 @@ def temporary_modules(modules=None, attributes=None):
 
     Examples:
         >>> with temporary_modules({"old.module": "new.module"}, {"old.module.attribute": "new.module.attribute"}):
-        >>> import old.module  # this will now import new.module
-        >>> from old.module import attribute  # this will now import new.module.attribute
+        ...     import old.module  # this will now import new.module
+        ...     from old.module import attribute  # this will now import new.module.attribute
 
     Notes:
         The changes are only in effect inside the context manager and are undone once the context manager exits.
@@ -1595,6 +1556,7 @@ def temporary_modules(modules=None, attributes=None):
 
     missing = object()
     previous = []  # (module, attribute, prior value) so exiting restores e.g. pathlib.WindowsPath
+    previous_modules = []  # (module path, prior value) so existing aliases survive the context
     with _temporary_modules_lock:
         try:
             # Set attributes in sys.modules under their old name
@@ -1607,15 +1569,18 @@ def temporary_modules(modules=None, attributes=None):
 
             # Set modules in sys.modules under their old name
             for old, new in modules.items():
+                previous_modules.append((old, sys.modules.get(old, missing)))
                 sys.modules[old] = import_module(new)
 
             yield
         finally:
-            # Remove the temporary module paths and attributes
-            for old in modules:
-                if old in sys.modules:
-                    del sys.modules[old]
-            for module, attr, value in previous:
+            # Restore the temporary module paths and attributes
+            for old, value in reversed(previous_modules):
+                if value is missing:
+                    sys.modules.pop(old, None)
+                else:
+                    sys.modules[old] = value
+            for module, attr, value in reversed(previous):
                 if value is missing:
                     delattr(module, attr)
                 else:
@@ -1623,33 +1588,25 @@ def temporary_modules(modules=None, attributes=None):
 
 
 class _SafeLoad:
-    """Opt-in restricted checkpoint loading: reconstruct only known model classes (`weights_only=True` plus an
-    allow-list) and build models without `eval()`.
+    """Opt-in restricted checkpoint loading that reconstructs only known model classes.
 
-    Enabled per-process by the `ULTRALYTICS_SAFE_LOAD` env flag, or per-call by `torch_safe_load(..., safe_only=True)`.
-    Default loading (flag off) is unchanged. The globals a restricted load registers stay registered for the process, so
-    they also apply to any other `torch.load(weights_only=True)` call made afterwards.
+    Loading uses `weights_only=True` plus an allow-list of known classes. Enabled per-process by the
+    `ULTRALYTICS_SAFE_LOAD` env flag, or per-call by `torch_safe_load(..., safe_only=True)`. Default loading (flag off)
+    is unchanged. The globals a restricted load registers stay registered for the process, so they also apply to any
+    other `torch.load(weights_only=True)` call made afterwards.
     """
 
     # Restricted loading needs torch 2.6+: the checkpoint global scan and `(obj, "module.Name")` allow-list aliases.
-    # On older torch restricted loading degrades to a standard load.
+    # On older torch a restricted load raises: it must never fall back to a standard load.
     SUPPORTED = hasattr(torch.serialization, "get_unsafe_globals_in_checkpoint")
     _registry = None  # {"module.Name": allow-list entry}, built once per process
     _lock = (
         threading.Lock()
     )  # add_safe_globals rebinds a process-global set; held across _build(), so no load may run at import
-    _local = threading.local()  # per-thread flag set while a weights_only load is in progress
 
     @classmethod
-    def restricted(cls):
-        """Whether model construction should use the no-eval, known-layer path (env flag or an in-progress load)."""
-        return cls.SUPPORTED and (SAFE_LOAD or getattr(cls._local, "active", False))
-
-    @classmethod
-    @contextlib.contextmanager
-    def loading(cls, weight):
-        """Load with `weights_only=True`: register the globals this checkpoint needs and mark the thread restricted, so
-        a checkpoint that reaches model construction (parse_model) also uses the no-eval, known-layer path.
+    def register(cls, weight):
+        """Prepare a `weights_only=True` load by registering the globals a checkpoint needs.
 
         Globals are registered with `add_safe_globals` for the life of the process, never scoped per load: the
         `safe_globals()` context manager removes its entries from a process-global set on exit, so with concurrent
@@ -1657,6 +1614,9 @@ class _SafeLoad:
         the globals a checkpoint references also keeps the restricted unpickler fast — torch rebuilds its lookup from
         the whole registered set on every GLOBAL/NEWOBJ/REDUCE/BUILD opcode, so a 660-entry allow-list nearly doubled
         the load time of a checkpoint that references 20 of them.
+
+        Args:
+            weight (str | Path): Path to the checkpoint about to be loaded.
         """
         try:
             needed = torch.serialization.get_unsafe_globals_in_checkpoint(weight)
@@ -1665,21 +1625,50 @@ class _SafeLoad:
         with cls._lock:
             if cls._registry is None:
                 cls._registry = cls._build()
+            class_modules = {"ultralytics.nn.distill_model", "ultralytics.utils.loss", "ultralytics.utils.tal"}
+            for name in needed:
+                module, _, attr = name.rpartition(".")
+                if name not in cls._registry and (
+                    module in {"torch.nn.modules", "ultralytics.nn.modules", "ultralytics.nn.tasks"}
+                    or module.rpartition(".")[0] in {"torch.nn.modules", "ultralytics.nn.modules"}
+                    or module in class_modules
+                ):
+                    obj = getattr(importlib.import_module(module), attr, None)
+                    if isinstance(obj, type) and (
+                        obj.__module__ == module if module in class_modules else issubclass(obj, nn.Module)
+                    ):
+                        cls._registry[name] = obj
             if any(name.startswith("torchvision.transforms.") for name in needed):
                 # Classification preprocessing transforms; imported only for checkpoints that serialize them.
                 import torchvision.transforms.transforms as tvt
                 from torchvision.transforms.functional import InterpolationMode
 
-                for obj in (tvt.Compose, tvt.Normalize, tvt.Resize, tvt.CenterCrop, tvt.ToTensor, InterpolationMode):
+                from ultralytics.data.augment import ClassifyLetterBox  # docs custom classify transforms letterbox
+
+                tfs = (tvt.Compose, tvt.Normalize, tvt.Resize, tvt.CenterCrop, tvt.ToTensor, tvt.ToPILImage)
+                for obj in (*tfs, InterpolationMode, ClassifyLetterBox, np.asarray):
                     cls._registry[f"{obj.__module__}.{obj.__qualname__}"] = obj
-            entries = [cls._registry[name] for name in needed if name in cls._registry]
+            if "ultralytics.nn.text_model.CLIP" in needed:
+                import clip
+
+                from ultralytics.nn.text_model import CLIP
+
+                for obj in (
+                    CLIP,
+                    clip.model.CLIP,
+                    clip.model.LayerNorm,
+                    clip.model.QuickGELU,
+                    clip.model.ResidualAttentionBlock,
+                    clip.model.Transformer,
+                    clip.model.VisionTransformer,
+                    clip.clip._convert_image_to_rgb,
+                ):
+                    cls._registry[f"{obj.__module__}.{obj.__qualname__}"] = obj
+            entries = [(cls._registry[name], name) for name in needed if name in cls._registry]
+            if "numpy.dtype" in needed:
+                entries.append(type(np.dtype(np.float64)))  # Built dynamically, absent from the checkpoint global scan.
             if entries:
                 torch.serialization.add_safe_globals(entries)
-        cls._local.active = True
-        try:
-            yield
-        finally:
-            cls._local.active = False
 
     @staticmethod
     def activation(act):
@@ -1687,6 +1676,15 @@ class _SafeLoad:
 
         Accepts only the documented `[torch.]nn.<Class>(literal args)` shape (e.g. `nn.SiLU()`,
         `torch.nn.LeakyReLU(0.1)`) with literal arguments, and rejects anything else.
+
+        Args:
+            act (str): Activation spec from the model YAML.
+
+        Returns:
+            (torch.nn.Module): The instantiated activation module.
+
+        Raises:
+            TypeError: If the spec is not a literal-argument `torch.nn` module call.
         """
         import ast
 
@@ -1708,60 +1706,22 @@ class _SafeLoad:
             return klass(*args, **kwargs)
         except Exception as e:
             raise TypeError(
-                emojis(f"ERROR ❌️ unsupported activation '{act}' blocked during restricted model load.")
+                emojis(f"ERROR ❌️ unsupported activation '{act}', expected a torch.nn module e.g. 'nn.SiLU()'.")
             ) from e
 
     @classmethod
     def _build(cls):
-        """Auto-discover `nn.Module` subclasses across `torch.nn` and the ultralytics model families, registered under
-        every namespace path they are reachable from (covering re-exports such as `block.RealNVP` as
-        `head.RealNVP`), plus legacy aliases.
-
-        Returns:
-            (dict): `torch.serialization.add_safe_globals` entries — classes and `(obj, "module.Name")` aliases — keyed
-                by the pickled "module.Name" path each one serves.
-        """
+        """Build the known data globals and legacy aliases; model classes are resolved only when referenced."""
         import enum
-        import importlib
-        import inspect
         import pathlib
-        import pkgutil
 
-        import torch.nn.modules as torch_nn
-
-        import ultralytics.nn.modules as ul_nn
         import ultralytics.utils.loss as ul_loss
-        import ultralytics.utils.tal as ul_tal
-        from ultralytics.nn import tasks as ul_tasks  # noqa: PLW0406
 
         allow = []
 
-        def _scan(pkg):
-            mods = [pkg]
-            if hasattr(pkg, "__path__"):  # package: include all submodules
-                for info in pkgutil.iter_modules(pkg.__path__, f"{pkg.__name__}."):
-                    try:
-                        mods.append(importlib.import_module(info.name))
-                    except Exception:  # noqa: S112  # optional/oddball submodule — skip
-                        continue
-            for mod in mods:
-                for name, klass in inspect.getmembers(mod, inspect.isclass):
-                    if issubclass(klass, nn.Module):
-                        # Register under the path the class is reachable from — matches how a checkpoint pickled it.
-                        allow.append((klass, f"{mod.__name__}.{name}"))
-
-        _scan(torch_nn)  # PyTorch nn modules
-        _scan(ul_nn)  # ultralytics block/conv/head/transformer
-        _scan(ul_tasks)  # ultralytics task models
-
-        # Criteria pickled inside pre-8.4.95 checkpoints (`ema.criterion` is stripped at save since then): the plain
-        # loss classes plus the nn.Module box losses and assigners they hold.
-        for mod in (ul_loss, ul_tal):
-            allow += [
-                klass for _, klass in inspect.getmembers(mod, inspect.isclass) if klass.__module__ == mod.__name__
-            ]
-
         # Non-nn.Module data globals in official checkpoints, incl. the pre-8.0.44 `ultralytics.yolo.utils` path.
+        scalar = np.float64(0).__reduce__()[0]
+        allow += [np.dtype, (scalar, "numpy.core.multiarray.scalar"), (scalar, "numpy._core.multiarray.scalar")]
         allow.append(IterableSimpleNamespace)
         allow.append((IterableSimpleNamespace, "ultralytics.yolo.utils.IterableSimpleNamespace"))
 
@@ -1769,7 +1729,11 @@ class _SafeLoad:
         def _getattr(obj, name):  # ckpts pickle `Detect.forward` and `InterpolationMode.BILINEAR` via getattr
             if isinstance(obj, type) and not name.startswith("__") and issubclass(obj, (nn.Module, enum.Enum)):
                 return getattr(obj, name)
-            raise pickle.UnpicklingError(f"unsafe getattr({obj!r}, {name!r}) blocked during restricted model load")
+            if isinstance(obj, nn.Module) and name in {"forward", "forward_fuse"}:
+                return getattr(type(obj), name).__get__(obj)
+            raise pickle.UnpicklingError(
+                f"unsafe getattr({type(obj).__name__}, {name!r}) blocked during restricted model load"
+            )
 
         allow += [
             (nn.Identity, "ultralytics.nn.modules.block.Silence"),  # YOLOv9e
@@ -1777,27 +1741,23 @@ class _SafeLoad:
             (ul_loss.E2EDetectLoss, "ultralytics.utils.loss.v10DetectLoss"),  # YOLOv10
             (_getattr, "builtins.getattr"),  # non-det YOLOv8, YOLO11 ckpts (restrict to nn.Module attrs)
         ]
-        if WINDOWS:
-            allow += [
-                pathlib.WindowsPath,
-                (pathlib.WindowsPath, "pathlib.WindowsPath"),
-                (pathlib.WindowsPath, "pathlib.PosixPath"),
-                (pathlib.WindowsPath, f"{pathlib.PosixPath.__module__}.{pathlib.PosixPath.__qualname__}"),
-            ]
-        else:
-            allow += [
-                pathlib.PosixPath,
-                (pathlib.PosixPath, "pathlib.PosixPath"),
-                (pathlib.PosixPath, "pathlib.WindowsPath"),
-                (pathlib.PosixPath, f"{pathlib.WindowsPath.__module__}.{pathlib.WindowsPath.__qualname__}"),
-            ]
-        return {(e[1] if isinstance(e, tuple) else f"{e.__module__}.{e.__qualname__}"): e for e in allow}
+        # Map either OS's pickled path to the local class; Python 3.13 pickles name them under `pathlib._local`.
+        path = pathlib.WindowsPath if WINDOWS else pathlib.PosixPath
+        allow += [(path, f"{m}.{c}") for m in ("pathlib", "pathlib._local") for c in ("PosixPath", "WindowsPath")]
+        return {
+            (e[1] if isinstance(e, tuple) else f"{e.__module__}.{e.__qualname__}"): (
+                e[0] if isinstance(e, tuple) else e
+            )
+            for e in allow
+        }
 
 
 def torch_safe_load(weight, safe_only=None):
-    """Attempt to load a PyTorch model with the torch.load() function. If a ModuleNotFoundError is raised, it catches
-    the error, logs a warning message, and attempts to install the missing module via the check_requirements()
-    function. After installation, the function again attempts to load the model using torch.load().
+    """Load a PyTorch checkpoint with torch.load(), handling legacy module paths and common load failures.
+
+    A checkpoint that needs a missing third-party module raises a ModuleNotFoundError, and nothing is installed. A
+    corrupt cached official asset requested by bare name is re-downloaded once; other unreadable files raise a
+    TypeError.
 
     Args:
         weight (str | Path): The file path of the PyTorch model.
@@ -1806,8 +1766,8 @@ def torch_safe_load(weight, safe_only=None):
             variable (off), so standard usage is unchanged; set the env to opt in.
 
     Returns:
-        (dict): The loaded model checkpoint.
-        (str): The loaded filename.
+        ckpt (dict): The loaded model checkpoint.
+        file (str): The loaded filename.
 
     Examples:
         >>> from ultralytics.nn.tasks import torch_safe_load
@@ -1818,7 +1778,7 @@ def torch_safe_load(weight, safe_only=None):
     if safe_only is None:
         safe_only = SAFE_LOAD
     if safe_only and not _SafeLoad.SUPPORTED:
-        safe_only = False
+        raise RuntimeError(f"Safe checkpoint loading requires torch>=2.6, but torch=={torch.__version__} is installed.")
     check_suffix(file=weight, suffix=".pt")
     file = attempt_download_asset(weight)  # search online if missing locally
 
@@ -1842,8 +1802,8 @@ def torch_safe_load(weight, safe_only=None):
             },
         ):
             if safe_only:
-                with _SafeLoad.loading(file):  # weights_only load against the known-class allow-list
-                    return torch_load(file, map_location="cpu", weights_only=True)
+                _SafeLoad.register(file)  # weights_only load against the known-class allow-list
+                return torch_load(file, map_location="cpu", weights_only=True)
             return torch_load(file, map_location="cpu")
 
     # weights_only=True raises on a TorchScript archive; the default path returns a ScriptModule instead.
@@ -1878,7 +1838,7 @@ def torch_safe_load(weight, safe_only=None):
             raise TypeError(
                 emojis(
                     f"ERROR ❌️ {weight} is not a loadable checkpoint — the file is empty, truncated or corrupted "
-                    f"({type(e).__name__}: {e}).\nRecommend fixes are to re-download or re-export the file, or to "
+                    f"({type(e).__name__}: {e}).\nRecommended fixes are to re-download or re-export the file, or to "
                     f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
                 )
             ) from e
@@ -1894,7 +1854,7 @@ def torch_safe_load(weight, safe_only=None):
                     f"ERROR ❌️ {weight} appears to be an Ultralytics YOLOv5 model originally trained "
                     f"with https://github.com/ultralytics/yolov5. This model is NOT forwards compatible with "
                     f"YOLOv8 at https://github.com/ultralytics/ultralytics."
-                    f"\nRecommend fixes are to train a new model using the latest 'ultralytics' package or to "
+                    f"\nRecommended fixes are to train a new model using the latest 'ultralytics' package or to "
                     f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
                 )
             ) from e
@@ -1912,18 +1872,14 @@ def torch_safe_load(weight, safe_only=None):
                     "Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
                 )
             ) from e
-        if safe_only:
-            # Under weights_only loading, do not auto-install a module named by the checkpoint or fall back to a
-            # weights_only=False reload.
-            raise
-        LOGGER.warning(
-            f"{weight} appears to require '{e.name}', which is not in Ultralytics requirements."
-            f"\nAutoInstall will run now for '{e.name}' but this feature will be removed in the future."
-            f"\nRecommend fixes are to train a new model using the latest 'ultralytics' package or to "
-            f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
-        )
-        check_requirements(e.name)  # install missing module
-        ckpt = torch_load(file, map_location="cpu")
+        elif e.name == "omegaconf":
+            raise ModuleNotFoundError(
+                emojis(
+                    f"ERROR ❌️ {weight} was saved by an early YOLOv8 release (ultralytics<=8.0.11) and needs "
+                    "'omegaconf' to load. Install it in this environment with 'python -m pip install omegaconf'."
+                )
+            ) from e
+        raise
 
     if isinstance(ckpt, torch.jit.ScriptModule):
         raise TypeError(torchscript_error)  # default path: torch.load dispatched to torch.jit.load and succeeded
@@ -1939,6 +1895,12 @@ def torch_safe_load(weight, safe_only=None):
     return ckpt, file
 
 
+def _checkpoint_max_det(weights, model):
+    """Prefer the latest training limit and preserve it across module transfers without training arguments."""
+    args = weights.get("train_args", {}) if isinstance(weights, dict) else {}
+    return args.get("max_det", getattr(model, "ckpt_max_det", None))
+
+
 def load_checkpoint(weight, device=None, inplace=True, fuse=False):
     """Load single model weights.
 
@@ -1949,12 +1911,18 @@ def load_checkpoint(weight, device=None, inplace=True, fuse=False):
         fuse (bool): Whether to fuse model.
 
     Returns:
-        (torch.nn.Module): Loaded model.
-        (dict): Model checkpoint dictionary.
+        model (torch.nn.Module): Loaded FP32 model in eval mode.
+        ckpt (dict): Model checkpoint dictionary.
     """
     if str(weight).lower().startswith(REMOTE_FILE_PREFIXES):
         weight = check_file(weight, download_dir=SETTINGS["weights_dir"])
     ckpt, weight = torch_safe_load(weight)  # load ckpt
+    if isinstance(ckpt, dict) and ckpt.get("format") == "yolo26-ocr-v1":
+        from ultralytics.models.yolo.ocr import OCRModel
+
+        return OCRModel(ckpt, str(weight), device=device), {
+            k: v for k, v in ckpt.items() if k not in {"detector", "detail_stem", "p2_lin", "head"}
+        }
     args = {**DEFAULT_CFG_DICT, **(ckpt.get("train_args", {}))}  # combine model and default args, preferring model args
     candidate = ckpt.get("ema") or ckpt.get("model")
     if not isinstance(candidate, torch.nn.Module):
@@ -1964,12 +1932,14 @@ def load_checkpoint(weight, device=None, inplace=True, fuse=False):
                 f"Use an official Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
             )
         )
+    if hasattr(candidate, "student_model"):  # mid-run distillation checkpoint: load its student
+        candidate._remove_feature_hooks()
+        candidate = candidate.student_model
     model = candidate.float()  # FP32 model
-    if ckpt.get("modelopt"):  # QAT checkpoint: re-apply the fake-quantization it learned
-        restore_qat(model, ckpt["modelopt"])
 
     # Model compatibility updates
     model.args = args  # attach args to model
+    model.ckpt_max_det = _checkpoint_max_det(ckpt, model)  # prediction mutates the head limit
     model.pt_path = str(weight)  # attach *.pt file path to model as string (avoids WindowsPath pickle issues)
     model.task = getattr(model, "task", guess_model_task(model))
     if not hasattr(model, "stride"):
@@ -1997,8 +1967,8 @@ def parse_model(d, ch, verbose=True):
         verbose (bool): Whether to print model details.
 
     Returns:
-        (torch.nn.Sequential): PyTorch model.
-        (list): Sorted list of layer indices whose outputs need to be saved.
+        model (torch.nn.Sequential): PyTorch model.
+        save (list): Sorted list of layer indices whose outputs need to be saved.
     """
     import ast
 
@@ -2015,190 +1985,197 @@ def parse_model(d, ch, verbose=True):
             LOGGER.warning(f"no model scale passed. Assuming scale='{scale}'.")
         depth, width, max_channels = scales[scale]
 
-    restricted = _SafeLoad.restricted()
-    if act:
-        # redefine default activation, i.e. Conv.default_act = torch.nn.SiLU(). Under restricted loading, resolve the
-        # spec without eval() (see _SafeLoad.activation).
-        Conv.default_act = _SafeLoad.activation(act) if restricted else eval(act)
+    default_act, default_legacy = Conv.default_act, Detect.legacy  # restore process-wide class state on return/error
+    try:
+        if act:
+            Conv.default_act = _SafeLoad.activation(
+                act
+            )  # redefine default activation, i.e. Conv.default_act = nn.SiLU()
+            if verbose:
+                LOGGER.info(f"{colorstr('activation:')} {act}")  # print
+
         if verbose:
-            LOGGER.info(f"{colorstr('activation:')} {act}")  # print
-
-    if verbose:
-        LOGGER.info(f"\n{'':>3}{'from':>20}{'n':>3}{'params':>10}  {'module':<45}{'arguments':<30}")
-    ch = [ch]
-    layers, save, c2 = [], [], ch[-1]  # layers, savelist, ch out
-    base_modules = frozenset(
-        {
-            Classify,
-            Conv,
-            ConvTranspose,
-            GhostConv,
-            Bottleneck,
-            GhostBottleneck,
-            SPP,
-            SPPF,
-            C2fPSA,
-            C2PSA,
-            DWConv,
-            Focus,
-            BottleneckCSP,
-            C1,
-            C2,
-            C2f,
-            C3k2,
-            RepNCSPELAN4,
-            ELAN1,
-            ADown,
-            AConv,
-            SPPELAN,
-            C2fAttn,
-            C3,
-            C3TR,
-            C3Ghost,
-            torch.nn.ConvTranspose2d,
-            DWConvTranspose2d,
-            C3x,
-            RepC3,
-            PSA,
-            SCDown,
-            C2fCIB,
-            A2C2f,
-        }
-    )
-    repeat_modules = frozenset(  # modules with 'repeat' arguments
-        {
-            BottleneckCSP,
-            C1,
-            C2,
-            C2f,
-            C3k2,
-            C2fAttn,
-            C3,
-            C3TR,
-            C3Ghost,
-            C3x,
-            RepC3,
-            C2fPSA,
-            C2fCIB,
-            C2PSA,
-            A2C2f,
-        }
-    )
-    for i, (f, n, m, args) in enumerate(d["backbone"] + d["head"]):  # from, number, module, args
-        m = (
-            getattr(torch.nn, m[3:])
-            if m.startswith("nn.")
-            else getattr(__import__("torchvision").ops, m[16:])
-            if m.startswith("torchvision.ops.")
-            else globals()[m]
-        )  # get module
-        if restricted and not (isinstance(m, type) and issubclass(m, torch.nn.Module)):
-            # Under restricted loading, only known model layers may be named here.
-            raise TypeError(emojis(f"ERROR ❌️ module '{m}' is not a permitted model layer under restricted loading."))
-        for j, a in enumerate(args):
-            if isinstance(a, str):
-                with contextlib.suppress(ValueError):
-                    args[j] = locals()[a] if a in locals() else ast.literal_eval(a)
-        n = n_ = max(round(n * depth), 1) if n > 1 else n  # depth gain
-        if m in base_modules:
-            c1, c2 = ch[f], args[0]
-            if m is not Classify:  # Classify() output must stay at nc; every other layer scales by width
-                c2 = make_divisible(min(c2, max_channels) * width, 8)
-            if m is C2fAttn:  # set 1) embed channels and 2) num heads
-                args[2] = int(max(round(min(args[2], max_channels // 2 // 32)) * width, 1) if args[2] > 1 else args[2])
-                hidden_channels = int(c2 * (args[6] if len(args) > 6 else 0.5))
-                if hidden_channels % args[2]:
-                    raise ValueError(
-                        f"C2fAttn hidden channels {hidden_channels} (from c2={c2}) must be divisible by nh={args[2]}; "
-                        "adjust width_multiple, nh, or C2fAttn expansion"
-                    )
-                args[1] = hidden_channels
-
-            args = [c1, c2, *args[1:]]
-            if m in repeat_modules:
-                args.insert(2, n)  # number of repeats
-                n = 1
-            if m is C3k2:  # for M/L/X sizes
-                legacy = False
-                if scale in {"m", "l", "x"}:
-                    args[3:4] = [True]  # slice assignment also supplies c3k when the YAML omits it
-            if m is A2C2f:
-                legacy = False
-                if scale in {"l", "x"}:  # for L/X sizes
-                    args.extend((True, 1.2))
-            if m is C2fCIB:
-                legacy = False
-        elif m is AIFI:
-            args = [ch[f], *args]
-        elif m in frozenset({HGStem, HGBlock}):
-            c1, cm, c2 = ch[f], args[0], args[1]
-            args = [c1, cm, c2, *args[2:]]
-            if m is HGBlock:
-                args.insert(4, n)  # number of repeats
-                n = 1
-        elif m is ResNetLayer:
-            c2 = args[1] if args[3] else args[1] * 4
-        elif m is torch.nn.BatchNorm2d:
-            args = [ch[f]]
-        elif m is Concat:
-            c2 = sum(ch[x] for x in f)
-        elif m in frozenset(
+            LOGGER.info(f"\n{'':>3}{'from':>20}{'n':>3}{'params':>10}  {'module':<45}{'arguments':<30}")
+        ch = [ch]
+        layers, save, c2 = [], [], ch[-1]  # layers, savelist, ch out
+        base_modules = frozenset(
             {
-                Detect,
-                WorldDetect,
-                YOLOEDetect,
-                Segment,
-                Segment26,
-                YOLOESegment,
-                YOLOESegment26,
-                Pose,
-                Pose26,
-                OBB,
-                OBB26,
+                Classify,
+                Conv,
+                ConvTranspose,
+                GhostConv,
+                Bottleneck,
+                GhostBottleneck,
+                SPP,
+                SPPF,
+                C2fPSA,
+                C2PSA,
+                DWConv,
+                Focus,
+                BottleneckCSP,
+                C1,
+                C2,
+                C2f,
+                C3k2,
+                RepNCSPELAN4,
+                ELAN1,
+                ADown,
+                AConv,
+                SPPELAN,
+                C2fAttn,
+                C3,
+                C3TR,
+                C3Ghost,
+                torch.nn.ConvTranspose2d,
+                DWConvTranspose2d,
+                C3x,
+                RepC3,
+                PSA,
+                SCDown,
+                C2fCIB,
+                A2C2f,
             }
-        ):
-            args.extend([reg_max, end2end, [ch[x] for x in f]])
-            if m is Segment or m is YOLOESegment or m is Segment26 or m is YOLOESegment26:
-                args[2] = make_divisible(min(args[2], max_channels) * width, 8)
-            if m in {Detect, YOLOEDetect, Segment, Segment26, YOLOESegment, YOLOESegment26, Pose, Pose26, OBB, OBB26}:
-                m.legacy = legacy
-        elif m is Depth:
-            args = [*args[:1], [ch[x] for x in f]]  # c_mid, ch tuple; drops the legacy mode arg old checkpoints store
-        elif m is SemanticSegment:
-            args.append([ch[x] for x in f])  # nc, ch tuple
-        elif m is v10Detect:
-            args.append([ch[x] for x in f])
-        elif m is ImagePoolingAttn:
-            args.insert(1, [ch[x] for x in f])  # channels as second arg
-        elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
-            args.insert(1, [ch[x] for x in f])
-        elif m is CBLinear:
-            c2 = args[0]
-            c1 = ch[f]
-            args = [c1, c2, *args[1:]]
-        elif m is CBFuse:
-            c2 = ch[f[-1]]
-        elif m in frozenset({TorchVision, Index}):
-            c2 = args[0]
-            c1 = ch[f]
-            args = [*args[1:]]
-        else:
-            c2 = ch[f]
+        )
+        repeat_modules = frozenset(  # modules with 'repeat' arguments
+            {
+                BottleneckCSP,
+                C1,
+                C2,
+                C2f,
+                C3k2,
+                C2fAttn,
+                C3,
+                C3TR,
+                C3Ghost,
+                C3x,
+                RepC3,
+                C2fPSA,
+                C2fCIB,
+                C2PSA,
+                A2C2f,
+            }
+        )
+        for i, (f, n, m, args) in enumerate(d["backbone"] + d["head"]):  # from, number, module, args
+            m = (
+                getattr(torch.nn, m[3:])
+                if m.startswith("nn.")
+                else getattr(__import__("torchvision").ops, m[16:])
+                if m.startswith("torchvision.ops.")
+                else globals()[m]
+            )  # get module
+            if not (isinstance(m, type) and issubclass(m, torch.nn.Module)):
+                raise TypeError(emojis(f"ERROR ❌️ module '{m}' is not a permitted model layer."))
+            for j, a in enumerate(args):
+                if isinstance(a, str):
+                    with contextlib.suppress(ValueError, SyntaxError):
+                        args[j] = locals()[a] if a in locals() else ast.literal_eval(a)
+            n = n_ = max(round(n * depth), 1) if n > 1 else n  # depth gain
+            if m in base_modules:
+                c1, c2 = ch[f], args[0]
+                if m is not Classify:  # Classify() output must stay at nc; every other layer scales by width
+                    c2 = make_divisible(min(c2, max_channels) * width, 8)
+                if m is C2fAttn:  # set 1) embed channels and 2) num heads
+                    args[2] = int(
+                        max(round(min(args[2], max_channels // 2 // 32)) * width, 1) if args[2] > 1 else args[2]
+                    )
+                    hidden_channels = int(c2 * (args[6] if len(args) > 6 else 0.5))
+                    if hidden_channels % args[2]:
+                        raise ValueError(
+                            f"C2fAttn hidden channels {hidden_channels} (from c2={c2}) must be divisible by nh={args[2]}; "
+                            "adjust width_multiple, nh, or C2fAttn expansion"
+                        )
+                    args[1] = hidden_channels
 
-        m_ = torch.nn.Sequential(*(m(*args) for _ in range(n))) if n > 1 else m(*args)  # module
-        if m is SPPF and len(args) <= 3:  # Legacy YAML rows predate the unactivated YOLO26 SPPF.
-            for block in m_ if n > 1 else [m_]:
-                block.cv1.act = Conv.default_act
-        t = str(m)[8:-2].replace("__main__.", "")  # module type
-        m_.np = sum(x.numel() for x in m_.parameters())  # number params
-        m_.i, m_.f, m_.type = i, f, t  # attach index, 'from' index, type
-        if verbose:
-            LOGGER.info(f"{i:>3}{f!s:>20}{n_:>3}{m_.np:10.0f}  {t:<45}{args!s:<30}")  # print
-        save.extend(x % i for x in ([f] if isinstance(f, int) else f) if x != -1)  # append to savelist
-        layers.append(m_)
-        if i == 0:
-            ch = []
-        ch.append(c2)
+                args = [c1, c2, *args[1:]]
+                if m in repeat_modules:
+                    args.insert(2, n)  # number of repeats
+                    n = 1
+                if m is C3k2:  # for M/L/X sizes
+                    legacy = False
+                    if scale in {"m", "l", "x"}:
+                        args[3:4] = [True]  # slice assignment also supplies c3k when the YAML omits it
+                if m is A2C2f:
+                    legacy = False
+                    if scale in {"l", "x"}:  # for L/X sizes
+                        args.extend((True, 1.2))
+                if m is C2fCIB:
+                    legacy = False
+            elif m is AIFI:
+                args = [ch[f], *args]
+            elif m in frozenset({HGStem, HGBlock}):
+                c1, cm, c2 = ch[f], args[0], args[1]
+                args = [c1, cm, c2, *args[2:]]
+                if m is HGBlock:
+                    args.insert(4, n)  # number of repeats
+                    n = 1
+            elif m is ResNetLayer:
+                c2 = args[1] if args[3] else args[1] * 4
+            elif m is torch.nn.BatchNorm2d:
+                args = [ch[f]]
+            elif m is Concat:
+                c2 = sum(ch[x] for x in f)
+            elif m in frozenset(
+                {
+                    Detect,
+                    WorldDetect,
+                    YOLOEDetect,
+                    Segment,
+                    Segment26,
+                    YOLOESegment,
+                    YOLOESegment26,
+                    Pose,
+                    Pose26,
+                    OBB,
+                    OBB26,
+                }
+            ):
+                args.extend([reg_max, end2end, [ch[x] for x in f]])
+                if m is Segment or m is YOLOESegment or m is Segment26 or m is YOLOESegment26:
+                    args[2] = make_divisible(min(args[2], max_channels) * width, 8)
+                if m is not WorldDetect:
+                    Detect.legacy = legacy
+            elif m is Depth:
+                args = [
+                    *args[:1],
+                    [ch[x] for x in f],
+                ]  # c_mid, ch tuple; drops the legacy mode arg old checkpoints store
+            elif m is SemanticSegment:
+                args.append([ch[x] for x in f])  # nc, ch tuple
+            elif m is v10Detect:
+                args.append([ch[x] for x in f])
+            elif m is ImagePoolingAttn:
+                args.insert(1, [ch[x] for x in f])  # channels as second arg
+            elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
+                args.insert(1, [ch[x] for x in f])
+            elif m is CBLinear:
+                c2 = args[0]
+                c1 = ch[f]
+                args = [c1, c2, *args[1:]]
+            elif m is CBFuse:
+                c2 = ch[f[-1]]
+            elif m in frozenset({TorchVision, Index}):
+                c2 = args[0]
+                c1 = ch[f]
+                args = [*args[1:]]
+            else:
+                c2 = ch[f]
+
+            m_ = torch.nn.Sequential(*(m(*args) for _ in range(n))) if n > 1 else m(*args)  # module
+            if m is SPPF and len(args) <= 3:  # Legacy YAML rows predate the unactivated YOLO26 SPPF.
+                for block in m_ if n > 1 else [m_]:
+                    block.cv1.act = Conv.default_act
+            t = str(m)[8:-2].replace("__main__.", "")  # module type
+            m_.np = get_num_params(m_)
+            m_.i, m_.f, m_.type = i, f, t  # attach index, 'from' index, type
+            if verbose:
+                LOGGER.info(f"{i:>3}{f!s:>20}{n_:>3}{m_.np:10.0f}  {t:<45}{args!s:<30}")  # print
+            save.extend(x % i for x in ([f] if isinstance(f, int) else f) if x != -1)  # append to savelist
+            layers.append(m_)
+            if i == 0:
+                ch = []
+            ch.append(c2)
+    finally:
+        Conv.default_act, Detect.legacy = default_act, default_legacy
     return torch.nn.Sequential(*layers), sorted(save)
 
 
@@ -2255,7 +2232,7 @@ def guess_model_task(model):
         m = cfg["head"][-1][-2].lower()  # output module name
         if m in {"classify", "classifier", "cls", "fc"}:
             return "classify"
-        if "detect" in m:
+        if "detect" in m or "rtdetr" in m:
             return "detect"
         if "semanticsegment" in m:
             return "semantic"
@@ -2271,7 +2248,8 @@ def guess_model_task(model):
     # Guess from model cfg
     if isinstance(model, dict):
         with contextlib.suppress(Exception):
-            return cfg2task(model)
+            if task := cfg2task(model):
+                return task
     # Guess from PyTorch model
     if isinstance(model, torch.nn.Module):  # PyTorch model
         for x in "model.args", "model.model.args", "model.model.model.args":
@@ -2279,7 +2257,8 @@ def guess_model_task(model):
                 return eval(x)["task"]  # nosec B307: safe eval of known attribute paths
         for x in "model.yaml", "model.model.yaml", "model.model.model.yaml":
             with contextlib.suppress(Exception):
-                return cfg2task(eval(x))  # nosec B307: safe eval of known attribute paths
+                if task := cfg2task(eval(x)):  # nosec B307: safe eval of known attribute paths
+                    return task
         for m in model.modules():
             if isinstance(m, SemanticSegment):
                 return "semantic"
@@ -2293,7 +2272,7 @@ def guess_model_task(model):
                 return "obb"
             elif isinstance(m, Depth):
                 return "depth"
-            elif isinstance(m, (Detect, WorldDetect, YOLOEDetect, v10Detect)):
+            elif isinstance(m, (Detect, WorldDetect, YOLOEDetect, v10Detect, RTDETRDecoder)):
                 return "detect"
 
     if isinstance(model, (str, Path)):
@@ -2316,6 +2295,8 @@ def guess_model_task(model):
             return "obb"
         elif "-depth" in model.stem or "depth" in model.parts:
             return "depth"
+        elif "-ocr" in model.stem:
+            return "ocr"
         elif "detect" in model.parts:
             return "detect"
 

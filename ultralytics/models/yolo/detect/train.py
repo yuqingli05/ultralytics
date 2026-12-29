@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import random
-from copy import copy
 from typing import Any
 
 import numpy as np
@@ -13,12 +12,12 @@ from torch import nn
 
 from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.engine.trainer import BaseTrainer
-from ultralytics.models import yolo
 from ultralytics.nn.tasks import DetectionModel
-from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK
-from ultralytics.utils.patches import override_configs
+from ultralytics.utils import LOGGER, RANK
 from ultralytics.utils.plotting import plot_images, plot_labels
-from ultralytics.utils.torch_utils import torch_distributed_zero_first, unwrap_model
+from ultralytics.utils.torch_utils import BLOCKING_TRANSFER_DEVICES, torch_distributed_zero_first, unwrap_model
+
+from .val import DetectionValidator
 
 
 class DetectionTrainer(BaseTrainer):
@@ -35,14 +34,13 @@ class DetectionTrainer(BaseTrainer):
     Methods:
         build_dataset: Build YOLO dataset for training or validation.
         get_dataloader: Construct and return dataloader for the specified mode.
-        preprocess_batch: Preprocess a batch of images by scaling and converting to float.
+        preprocess_batch: Move a batch to the device, normalize images, and apply optional multi-scale resizing.
         set_model_attributes: Set model attributes based on dataset information.
         get_model: Return a YOLO detection model.
         get_validator: Return a validator for model evaluation.
         progress_string: Return a formatted string of training progress.
         plot_training_samples: Plot training samples with their annotations.
-        plot_training_labels: Create a labeled training plot of the YOLO model.
-        auto_batch: Calculate optimal batch size based on model memory requirements.
+        plot_training_labels: Plot the class and bounding box label distributions of the training dataset.
 
     Examples:
         >>> from ultralytics.models.yolo.detect import DetectionTrainer
@@ -51,15 +49,8 @@ class DetectionTrainer(BaseTrainer):
         >>> trainer.train()
     """
 
-    def __init__(self, cfg=DEFAULT_CFG, overrides: dict[str, Any] | None = None, _callbacks: dict | None = None):
-        """Initialize a DetectionTrainer object for training YOLO object detection models.
-
-        Args:
-            cfg (dict, optional): Default configuration dictionary containing training parameters.
-            overrides (dict, optional): Dictionary of parameter overrides for the default configuration.
-            _callbacks (dict, optional): Dictionary of callback functions to be executed during training.
-        """
-        super().__init__(cfg, overrides, _callbacks)
+    model_cls = DetectionModel
+    validator_cls = DetectionValidator
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
         """Build YOLO Dataset for training or validation.
@@ -105,7 +96,7 @@ class DetectionTrainer(BaseTrainer):
         )
 
     def preprocess_batch(self, batch: dict) -> dict:
-        """Preprocess a batch of images by scaling and converting to float.
+        """Move a batch to the device, normalize images to [0, 1], and apply optional multi-scale resizing.
 
         Args:
             batch (dict): Dictionary containing batch data with 'img' tensor.
@@ -115,8 +106,8 @@ class DetectionTrainer(BaseTrainer):
         """
         for k, v in batch.items():
             if isinstance(v, torch.Tensor):
-                batch[k] = v.to(self.device, non_blocking=self.device.type not in {"cpu", "mps"})
-        batch["img"] = batch["img"].float() / 255
+                batch[k] = v.to(self.device, non_blocking=self.device.type not in BLOCKING_TRANSFER_DEVICES)
+        batch["img"] = batch["img"].float().div_(255)  # in place on the new float copy of the uint8 batch
         if self.args.multi_scale > 0.0:
             imgs = batch["img"]
             sz = (
@@ -138,12 +129,9 @@ class DetectionTrainer(BaseTrainer):
 
     def set_model_attributes(self):
         """Set model attributes based on dataset information."""
-        # Nl = de_parallel(self.model).model[-1].nl  # number of detection layers (to scale hyps)
-        # self.args.box *= 3 / nl  # scale to layers
-        # self.args.cls *= self.data["nc"] / 80 * 3 / nl  # scale to classes and layers
-        # self.args.cls *= (self.args.imgsz / 640) ** 2 * 3 / nl  # scale to image size and layers
         self.model.nc = self.data["nc"]  # attach number of classes to model
         self.model.names = self.data["names"]  # attach class names to model
+        self.model.colors = self.data.get("colors")  # attach optional class colors to model
         self.model.args = self.args  # attach hyperparameters to model
 
     def set_model_names_for_load(self, model):
@@ -154,76 +142,36 @@ class DetectionTrainer(BaseTrainer):
 
     def get_class_counts(self):
         """Return per-class instance counts from the training dataset labels."""
-        classes = np.concatenate([lb["cls"].flatten() for lb in self.train_loader.dataset.labels], 0)
+        labels = self.train_loader.dataset.labels
+        labels = {lb.get("source_index", i): lb for i, lb in enumerate(labels)}  # count each tiled source once
+        classes = np.concatenate([lb["cls"].flatten() for lb in labels.values()], 0)
         return np.bincount(classes.astype(int), minlength=self.data["nc"]).astype(np.float32)
 
-    def compute_class_weights(self, class_counts):
-        """Convert class counts to inverse-frequency weights raised to the power of cls_pw."""
-        class_counts = np.where(class_counts == 0, 1.0, class_counts)
-        return (1.0 / class_counts) ** self.args.cls_pw  # apply power directly
-
-    def set_class_weights(self):
-        """Compute and set class weights for handling class imbalance.
-
-        Class weights are computed based on inverse class frequency in the training dataset,
-        raised to the power of cls_pw (0 < cls_pw <= 1 dampens; values are restricted to the range [0, 1]).
-        Final weights are normalized so their mean equals 1.0.
-        """
-        assert 0 <= self.args.cls_pw <= 1.0, "cls_pw must be in the range [0, 1]"
-        if self.args.cls_pw == 0.0:
-            return
-        class_counts = self.get_class_counts()
-        if not class_counts.any():  # nothing counted (e.g. missing/unreadable masks); keep default weights
-            return
-        weights = self.compute_class_weights(class_counts)
-        weights = weights / weights.mean()  # normalize so mean equals 1.0
-        model = unwrap_model(self.model)
-        if hasattr(model, "student_model"):
-            model = model.student_model  # distillation: the student model builds the loss criterion
-        model.class_weights = torch.from_numpy(weights).to(self.device)
-        LOGGER.info(f"Class weights: {model.class_weights.cpu().numpy().round(3)}")
-
-    def get_model(self, cfg: str | None = None, weights: str | None = None, verbose: bool = True):
-        """Return a YOLO detection model.
+    def get_model(self, cfg: str | dict | None = None, weights: torch.nn.Module | None = None, verbose: bool = True):
+        """Return a YOLO model of `self.model_cls` initialized with `cfg` and optional `weights`.
 
         Args:
-            cfg (str, optional): Path to model configuration file.
-            weights (str, optional): Path to model weights.
+            cfg (str | dict, optional): Model configuration file path or dictionary.
+            weights (torch.nn.Module, optional): Pretrained model whose weights are loaded into the new model.
             verbose (bool): Whether to display model information.
 
         Returns:
-            (DetectionModel): YOLO detection model.
+            (torch.nn.Module): Initialized YOLO model.
         """
         model = self.set_model_names_for_load(
-            DetectionModel(cfg, nc=self.data["nc"], ch=self.data["channels"], verbose=verbose and RANK == -1)
+            self.model_cls(cfg, nc=self.data["nc"], ch=self.data.get("channels", 3), verbose=verbose and RANK == -1)
         )
         if weights:
             model.load(weights)
         return model
-
-    def get_validator(self):
-        """Return a DetectionValidator for YOLO model validation."""
-        return yolo.detect.DetectionValidator(
-            self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks
-        )
 
     def _build_train_pipeline(self):
         """Build the training pipeline and align the default detection limit with observed dataset object counts."""
         super()._build_train_pipeline()
         if self.args.task in {"detect", "segment", "pose", "obb"}:
             datasets = {"train": self.train_loader.dataset, "val": self.test_loader.dataset}
-            yolo.detect.DetectionValidator._check_max_det(self.args, datasets)
+            DetectionValidator._check_max_det(self.args, datasets)
             unwrap_model(self.model).set_head_attr(max_det=self.args.max_det)
-
-    def progress_string(self):
-        """Return a formatted string of training progress with epoch, GPU memory, loss, instances and size."""
-        return ("\n" + "%11s" * (4 + len(self.loss_names))) % (
-            "Epoch",
-            "GPU_mem",
-            *self.loss_names,
-            "Instances",
-            "Size",
-        )
 
     def plot_training_samples(self, batch: dict[str, Any], ni: int) -> None:
         """Plot training samples with their annotations.
@@ -236,24 +184,13 @@ class DetectionTrainer(BaseTrainer):
             labels=batch,
             paths=batch["im_file"],
             fname=self.save_dir / f"train_batch{ni}.jpg",
+            names=self.data["names"] if "semantic_mask" in batch else None,  # World/YOLOE remap cls to prompt slots
+            class_colors=self.data.get("colors"),
             on_plot=self.on_plot,
-        )
+        ).join()  # complete before epoch-end callbacks read trainer.plots
 
     def plot_training_labels(self):
-        """Create a labeled training plot of the YOLO model."""
+        """Plot the class and bounding box label distributions of the training dataset."""
         boxes = np.concatenate([lb["bboxes"] for lb in self.train_loader.dataset.labels], 0)
         cls = np.concatenate([lb["cls"] for lb in self.train_loader.dataset.labels], 0)
         plot_labels(boxes, cls.squeeze(), names=self.data["names"], save_dir=self.save_dir, on_plot=self.on_plot)
-
-    def auto_batch(self):
-        """Get optimal batch size by calculating memory occupation of model.
-
-        Returns:
-            (int): Optimal batch size.
-        """
-        with override_configs(self.args, overrides={"cache": False}) as self.args:
-            train_dataset = self.build_dataset(self.data["train"], mode="train", batch=16)
-        max_num_obj = max(len(label["cls"]) for label in train_dataset.labels) * 4  # 4 for mosaic augmentation
-        n = len(train_dataset)
-        del train_dataset  # free memory
-        return super().auto_batch(max_num_obj, dataset_size=n)

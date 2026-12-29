@@ -7,14 +7,13 @@ from pathlib import Path
 from threading import Thread
 from urllib.request import Request, urlopen
 
-from ultralytics import SETTINGS, __version__
+from ultralytics import SETTINGS, __version__, utils
 from ultralytics.cfg import MODES, TASKS
 from ultralytics.utils import (
     ARGV,
     ENVIRONMENT,
     GIT,
     IS_PIP_PACKAGE,
-    ONLINE,
     PYTHON_VERSION,
     RANK,
     TESTS_RUNNING,
@@ -34,7 +33,7 @@ def _post(url: str, data: dict, timeout: float = 5.0) -> None:
 
 
 def _arch(model):
-    """Return the architecture a model is built from, i.e. 'yolo11n-seg', or None if it cannot be determined.
+    """Return the architecture a model is built from, e.g. 'yolo11n-seg', or None if it cannot be determined.
 
     The config travels inside a checkpoint, so fine-tuned models report the architecture they descend from however many
     generations back.
@@ -81,14 +80,13 @@ class Events:
             "CPU": get_cpu_info(),
             "version": __version__,
             "env": ENVIRONMENT,
-            "session_id": round(random.random() * 1e15),
+            "session_id": round(random.Random().random() * 1e15),
             "engagement_time_msec": 1000,
         }
         self.enabled = (
             SETTINGS["sync"]
             and RANK in {-1, 0}
             and not TESTS_RUNNING
-            and ONLINE
             and (IS_PIP_PACKAGE or GIT.origin == "https://github.com/ultralytics/ultralytics.git")
         )
 
@@ -97,12 +95,12 @@ class Events:
 
         Args:
             cfg (IterableSimpleNamespace): The configuration object containing mode and task information.
-            device (torch.device | str, optional): The device type (e.g., 'cpu', 'cuda').
+            device (torch.device, optional): The device used by the run, e.g. torch.device('cuda:0').
             run (BasePredictor | BaseTrainer, optional): The completed run, read for the mode's result fields.
         """
         # An event is named for its mode, so an arbitrary mode becomes an arbitrary event name, and GA4 drops every new
         # name once a property reaches 500 of them - eventually the real ones.
-        if not self.enabled or cfg.mode not in MODES or cfg.task not in TASKS:
+        if not self.enabled or cfg.mode not in MODES or cfg.task not in TASKS or not utils.ONLINE:
             return
 
         # Attempt to enqueue a new event
@@ -189,7 +187,7 @@ class Events:
         if (t - self.t) < self.rate_limit:
             return
 
-        # Overrate limit: send a snapshot of queued events in a background thread
+        # Over rate limit: send a snapshot of queued events in a background thread
         payload_events = list(self.events)  # snapshot to avoid race with queue reset
         Thread(
             target=_post,

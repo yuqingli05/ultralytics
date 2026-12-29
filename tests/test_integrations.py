@@ -1,24 +1,24 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import contextlib
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
-from tests import SOURCE
-from ultralytics import YOLO, download
-from ultralytics.utils import ASSETS_URL, DATASETS_DIR, SETTINGS
+from tests import SOURCE, coco_eval_image
+from ultralytics import YOLO
+from ultralytics.utils import DATASETS_DIR, ROOT, SETTINGS, YAML
 from ultralytics.utils.checks import check_requirements
 
 
 @pytest.mark.slow
-def test_tensorboard():
+def test_tensorboard(monkeypatch):
     """Test training with TensorBoard logging enabled."""
-    SETTINGS["tensorboard"] = True
+    monkeypatch.setitem(SETTINGS, "tensorboard", True)
     YOLO("yolo26n-cls.yaml").train(data="imagenet10", imgsz=32, epochs=3, plots=False, device="cpu")
-    SETTINGS["tensorboard"] = False
 
 
 @pytest.mark.skipif(not check_requirements("ray", install=False), reason="ray[tune] not installed")
@@ -74,10 +74,10 @@ def test_mlflow_keep_run_active(tmp_path, monkeypatch):
         mlflow.end_run()
 
 
-@pytest.mark.skipif(not check_requirements("tritonclient", install=False), reason="tritonclient[all] not installed")
+@pytest.mark.skipif(not check_requirements("tritonclient", install=False), reason="tritonclient not installed")
 def test_triton(tmp_path, isolated_model):
     """Test NVIDIA Triton Server functionalities with YOLO model."""
-    check_requirements("tritonclient[all]")
+    check_requirements("tritonclient[http,grpc]")
     from tritonclient.http import InferenceServerClient
 
     # Create variables
@@ -97,59 +97,57 @@ def test_triton(tmp_path, isolated_model):
     tag = "nvcr.io/nvidia/tritonserver:23.09-py3"  # 6.4 GB
 
     # Pull the image
-    subprocess.call(f"docker pull {tag}", shell=True)
+    subprocess.call(["docker", "pull", tag])
 
     # Run the Triton server and capture the container ID
-    container_id = (
-        subprocess.check_output(
-            f"docker run -d --rm -v {triton_repo}:/models -p 8000:8000 {tag} tritonserver --model-repository=/models",
-            shell=True,
-        )
-        .decode("utf-8")
-        .strip()
-    )
+    cmd = ["docker", "run", "-d", "--rm", "-v", f"{triton_repo}:/models", "-p", "8000:8000", tag]
+    container_id = subprocess.check_output([*cmd, "tritonserver", "--model-repository=/models"]).decode("utf-8").strip()
 
-    # Wait for the Triton server to start
-    triton_client = InferenceServerClient(url="localhost:8000", verbose=False, ssl=False)
+    try:
+        # Wait for the Triton server to start
+        triton_client = InferenceServerClient(url="localhost:8000", verbose=False, ssl=False)
 
-    # Wait until model is ready
-    for _ in range(10):
-        with contextlib.suppress(Exception):
-            assert triton_client.is_model_ready(model_name)
-            break
-        time.sleep(1)
+        # Wait until model is ready
+        for _ in range(10):
+            with contextlib.suppress(Exception):
+                assert triton_client.is_model_ready(model_name)
+                break
+            time.sleep(1)
 
-    # Check Triton inference
-    YOLO(f"http://localhost:8000/{model_name}", "detect")(SOURCE)  # exported model inference
-
-    # Kill and remove the container at the end of the test
-    subprocess.call(f"docker kill {container_id}", shell=True)
+        # Check Triton inference
+        YOLO(f"http://localhost:8000/{model_name}", "detect")(SOURCE)  # exported model inference
+    finally:
+        # Kill and remove the container at the end of the test
+        subprocess.call(["docker", "kill", container_id])
 
 
 @pytest.mark.skipif(not check_requirements("faster-coco-eval", install=False), reason="faster-coco-eval not installed")
-def test_faster_coco_eval():
-    """Validate YOLO model predictions on COCO dataset using faster-coco-eval."""
+def test_faster_coco_eval(tmp_path):
+    """Compare native box, mask and keypoint AP on a COCO image with a crowd and people without labeled keypoints."""
     from ultralytics.models.yolo.detect import DetectionValidator
     from ultralytics.models.yolo.pose import PoseValidator
     from ultralytics.models.yolo.segment import SegmentationValidator
 
-    args = {"model": "yolo26n.pt", "data": "coco8.yaml", "save_json": True, "imgsz": 64}
-    validator = DetectionValidator(args=args)
-    validator()
-    validator.is_coco = True
-    download(f"{ASSETS_URL}/instances_val2017.json", dir=DATASETS_DIR / "coco8/annotations")
-    _ = validator.eval_json(validator.stats)
-
-    args = {"model": "yolo26n-seg.pt", "data": "coco8-seg.yaml", "save_json": True, "imgsz": 64}
-    validator = SegmentationValidator(args=args)
-    validator()
-    validator.is_coco = True
-    download(f"{ASSETS_URL}/instances_val2017.json", dir=DATASETS_DIR / "coco8-seg/annotations")
-    _ = validator.eval_json(validator.stats)
-
-    args = {"model": "yolo26n-pose.pt", "data": "coco8-pose.yaml", "save_json": True, "imgsz": 64}
-    validator = PoseValidator(args=args)
-    validator()
-    validator.is_coco = True
-    download(f"{ASSETS_URL}/person_keypoints_val2017.json", dir=DATASETS_DIR / "coco8-pose/annotations")
-    _ = validator.eval_json(validator.stats)
+    args = {"imgsz": 320, "save_json": True, "plots": False, "project": str(tmp_path)}
+    assert YOLO("yolo26n.pt").val(data="coco8.yaml", **args).area_ap  # custom text labels
+    split = tmp_path / "coco" / "val2017.txt"
+    split.parent.mkdir()
+    image = shutil.copy2(coco_eval_image(), split.parent)
+    split.write_text(str(image), encoding="utf-8")
+    data = tmp_path / "data.yaml"
+    for cls, weight, metrics in (
+        (DetectionValidator, "yolo26n.pt", ("box",)),
+        (SegmentationValidator, "yolo26n-seg.pt", ("box", "seg")),
+        (PoseValidator, "yolo26n-pose.pt", ("box", "pose")),
+    ):
+        cfg = YAML.load(ROOT / "cfg/datasets" / ("coco-pose.yaml" if cls is PoseValidator else "coco.yaml"))
+        YAML.save(data, {**cfg, "path": str(DATASETS_DIR), "train": str(split), "val": str(split)})
+        validator = cls(args={**args, "model": weight, "data": str(data)})
+        reference = validator()
+        for attr in metrics:
+            native = getattr(validator.metrics, attr)
+            suffix = {"box": "B", "seg": "M", "pose": "P"}[attr]
+            assert f"metrics/mAP_large({suffix})" in validator.metrics.area_ap  # the reference ran for this output
+            assert native.map > 0
+            assert native.map == pytest.approx(reference[f"metrics/mAP50-95({suffix})"], rel=0, abs=3e-16)
+            assert native.map50 == pytest.approx(reference[f"metrics/mAP50({suffix})"], rel=0, abs=3e-16)

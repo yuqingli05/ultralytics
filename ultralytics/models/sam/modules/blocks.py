@@ -6,7 +6,6 @@ import copy
 import math
 from functools import partial
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -272,7 +271,7 @@ class SAM2TwoWayAttentionBlock(TwoWayAttentionBlock):
         norm2 (nn.LayerNorm): Layer normalization after the second attention block.
         mlp (MLP): MLP block for transforming query embeddings.
         norm3 (nn.LayerNorm): Layer normalization after the MLP block.
-        norm4 (nn.LayerNorm): Layer normalization after the third attention block.
+        norm4 (nn.LayerNorm): Layer normalization after the image-to-token attention block.
         cross_attn_image_to_token (Attention): Cross-attention layer from keys to queries.
         skip_first_layer_pe (bool): Flag to skip positional encoding in the first layer.
 
@@ -281,36 +280,15 @@ class SAM2TwoWayAttentionBlock(TwoWayAttentionBlock):
 
     Examples:
         >>> block = SAM2TwoWayAttentionBlock(embedding_dim=256, num_heads=8)
-        >>> sparse_input = torch.randn(1, 100, 256)
-        >>> dense_input = torch.randn(1, 256, 16, 16)
-        >>> sparse_output, dense_output = block(sparse_input, dense_input)
+        >>> queries, query_pe = torch.randn(1, 100, 256), torch.randn(1, 100, 256)
+        >>> keys, key_pe = torch.randn(1, 256, 256), torch.randn(1, 256, 256)
+        >>> queries, keys = block(queries, keys, query_pe, key_pe)
     """
 
-    def __init__(
-        self,
-        embedding_dim: int,
-        num_heads: int,
-        mlp_dim: int = 2048,
-        activation: type[nn.Module] = nn.ReLU,
-        attention_downsample_rate: int = 2,
-        skip_first_layer_pe: bool = False,
-    ) -> None:
-        """Initialize a SAM2TwoWayAttentionBlock for performing self-attention and cross-attention in two directions.
-
-        This block extends the TwoWayAttentionBlock and consists of four main components: self-attention on sparse
-        inputs, cross-attention from sparse to dense inputs, an MLP block on sparse inputs, and cross-attention from
-        dense to sparse inputs.
-
-        Args:
-            embedding_dim (int): The channel dimension of the embeddings.
-            num_heads (int): The number of heads in the attention layers.
-            mlp_dim (int): The hidden dimension of the MLP block.
-            activation (type[nn.Module]): The activation function of the MLP block.
-            attention_downsample_rate (int): The downsample rate for attention computations.
-            skip_first_layer_pe (bool): Whether to skip the positional encoding in the first layer.
-        """
-        super().__init__(embedding_dim, num_heads, mlp_dim, activation, attention_downsample_rate, skip_first_layer_pe)
-        self.mlp = MLP(embedding_dim, mlp_dim, embedding_dim, num_layers=2, act=activation)
+    @staticmethod
+    def _build_mlp(embedding_dim: int, mlp_dim: int, activation: type[nn.Module]) -> nn.Module:
+        """Build the 2-layer MLP block used by SAM2 two-way attention."""
+        return MLP(embedding_dim, mlp_dim, embedding_dim, num_layers=2, act=activation)
 
 
 class SAM2TwoWayTransformer(TwoWayTransformer):
@@ -335,47 +313,14 @@ class SAM2TwoWayTransformer(TwoWayTransformer):
     Examples:
         >>> transformer = SAM2TwoWayTransformer(depth=5, embedding_dim=256, num_heads=8, mlp_dim=2048)
         >>> image_embedding = torch.randn(1, 256, 64, 64)
+        >>> image_pe = torch.randn(1, 256, 64, 64)
         >>> query_embedding = torch.randn(1, 100, 256)
-        >>> output = transformer(image_embedding, query_embedding)
+        >>> output = transformer(image_embedding, image_pe, query_embedding)
         >>> print(output[0].shape, output[1].shape)
-        torch.Size([1, 100, 256]) torch.Size([1, 256, 64, 64])
+        torch.Size([1, 100, 256]) torch.Size([1, 4096, 256])
     """
 
-    def __init__(
-        self,
-        depth: int,
-        embedding_dim: int,
-        num_heads: int,
-        mlp_dim: int,
-        activation: type[nn.Module] = nn.ReLU,
-        attention_downsample_rate: int = 2,
-    ) -> None:
-        """Initialize a SAM2TwoWayTransformer instance.
-
-        This transformer decoder attends to an input image using queries with supplied positional embeddings. It is
-        designed for tasks like object detection, image segmentation, and point cloud processing.
-
-        Args:
-            depth (int): Number of layers in the transformer.
-            embedding_dim (int): Channel dimension for the input embeddings.
-            num_heads (int): Number of heads for multihead attention. Must divide embedding_dim.
-            mlp_dim (int): Channel dimension internal to the MLP block.
-            activation (type[nn.Module]): Activation function to use in the MLP block.
-            attention_downsample_rate (int): Downsampling rate for attention computations.
-        """
-        super().__init__(depth, embedding_dim, num_heads, mlp_dim, activation, attention_downsample_rate)
-        self.layers = nn.ModuleList()
-        for i in range(depth):
-            self.layers.append(
-                SAM2TwoWayAttentionBlock(
-                    embedding_dim=embedding_dim,
-                    num_heads=num_heads,
-                    mlp_dim=mlp_dim,
-                    activation=activation,
-                    attention_downsample_rate=attention_downsample_rate,
-                    skip_first_layer_pe=(i == 0),
-                )
-            )
+    _block_cls = SAM2TwoWayAttentionBlock
 
 
 class RoPEAttention(Attention):
@@ -430,7 +375,7 @@ class RoPEAttention(Attention):
         v = self._separate_heads(v, self.num_heads)
 
         # Apply rotary position encoding
-        w = h = math.sqrt(q.shape[-2])
+        w = h = int(math.sqrt(q.shape[-2]))
         self.freqs_cis = self.freqs_cis.to(q.device)
         if self.freqs_cis.shape[0] != q.shape[-2]:
             self.freqs_cis = self.compute_cis(end_x=w, end_y=h).to(q.device)
@@ -454,7 +399,7 @@ class RoPEAttention(Attention):
         return out
 
 
-def do_pool(x: torch.Tensor, pool: nn.Module, norm: nn.Module = None) -> torch.Tensor:
+def do_pool(x: torch.Tensor, pool: nn.Module | None, norm: nn.Module | None = None) -> torch.Tensor:
     """Apply pooling and optional normalization to a tensor, handling spatial dimension permutations."""
     if pool is None:
         return x
@@ -503,7 +448,7 @@ class MultiScaleAttention(nn.Module):
         dim: int,
         dim_out: int,
         num_heads: int,
-        q_pool: nn.Module = None,
+        q_pool: nn.Module | None = None,
     ):
         """Initialize multiscale attention with optional query pooling for efficient feature extraction."""
         super().__init__()
@@ -585,7 +530,7 @@ class MultiScaleBlock(nn.Module):
         num_heads: int,
         mlp_ratio: float = 4.0,
         drop_path: float = 0.0,
-        norm_layer: nn.Module | str = "LayerNorm",
+        norm_layer: type[nn.Module] | str = "LayerNorm",
         q_stride: tuple[int, int] | None = None,
         act_layer: type[nn.Module] = nn.GELU,
         window_size: int = 0,
@@ -643,7 +588,7 @@ class MultiScaleBlock(nn.Module):
 
         # Window Attention + Q Pooling (if stage change)
         x = self.attn(x)
-        if self.q_stride:
+        if self.q_stride and self.window_size > 0:
             # Shapes have changed due to Q pooling
             window_size = self.window_size // self.q_stride[0]
             H, W = shortcut.shape[1:3]
@@ -678,7 +623,6 @@ class PositionEmbeddingSine(nn.Module):
     Methods:
         _encode_xy: Encodes 2D positions using sine and cosine functions.
         encode_boxes: Encodes box coordinates and dimensions into positional embeddings.
-        encode_points: Encodes 2D point coordinates with sinusoidal positional embeddings.
         forward: Generates sinusoidal position embeddings for 2D inputs.
 
     Examples:
@@ -731,33 +675,15 @@ class PositionEmbeddingSine(nn.Module):
         pos_x, pos_y = self._encode_xy(x, y)
         return torch.cat((pos_y, pos_x, h[:, None], w[:, None]), dim=1)
 
-    encode = encode_boxes  # Backwards compatibility
-
-    @torch.no_grad()
-    def encode_points(self, x: torch.Tensor, y: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        """Encode 2D points with sinusoidal embeddings and append labels."""
-        (bx, nx), (by, ny), (bl, nl) = x.shape, y.shape, labels.shape
-        assert bx == by and nx == ny and bx == bl and nx == nl
-        pos_x, pos_y = self._encode_xy(x.flatten(), y.flatten())
-        pos_x, pos_y = pos_x.reshape(bx, nx, -1), pos_y.reshape(by, ny, -1)
-        return torch.cat((pos_y, pos_x, labels[:, :, None]), dim=2)
-
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> Tensor:
         """Generate sinusoidal position embeddings for 2D inputs like images."""
-        cache_key = (x.shape[-2], x.shape[-1])
-        if cache_key in self.cache:
-            return self.cache[cache_key][None].repeat(x.shape[0], 1, 1, 1)
-        y_embed = (
-            torch.arange(1, x.shape[-2] + 1, dtype=torch.float32, device=x.device)
-            .view(1, -1, 1)
-            .repeat(x.shape[0], 1, x.shape[-1])
-        )
-        x_embed = (
-            torch.arange(1, x.shape[-1] + 1, dtype=torch.float32, device=x.device)
-            .view(1, 1, -1)
-            .repeat(x.shape[0], x.shape[-2], 1)
-        )
+        h, w = x.shape[-2:]
+        cached = self.cache.get((h, w))
+        if cached is not None and cached.device == x.device and cached.dtype == x.dtype:
+            return cached[None].expand(x.shape[0], -1, -1, -1)
+        y_embed = torch.arange(1, h + 1, dtype=torch.float32, device=x.device).view(1, h, 1).expand(1, h, w)
+        x_embed = torch.arange(1, w + 1, dtype=torch.float32, device=x.device).view(1, 1, w).expand(1, h, w)
 
         if self.normalize:
             eps = 1e-6
@@ -771,9 +697,9 @@ class PositionEmbeddingSine(nn.Module):
         pos_y = y_embed[:, :, :, None] / dim_t
         pos_x = torch.stack((pos_x[:, :, :, 0::2].sin(), pos_x[:, :, :, 1::2].cos()), dim=4).flatten(3)
         pos_y = torch.stack((pos_y[:, :, :, 0::2].sin(), pos_y[:, :, :, 1::2].cos()), dim=4).flatten(3)
-        pos = torch.cat((pos_y, pos_x), dim=3).permute(0, 3, 1, 2)
-        self.cache[cache_key] = pos[0]
-        return pos
+        pos = torch.cat((pos_y, pos_x), dim=3).permute(0, 3, 1, 2).to(x.dtype)
+        self.cache[(h, w)] = pos[0]
+        return pos.expand(x.shape[0], -1, -1, -1)
 
 
 class PositionEmbeddingRandom(nn.Module):
@@ -810,7 +736,7 @@ class PositionEmbeddingRandom(nn.Module):
         # Assuming coords are in [0, 1]^2 square and have d_1 x ... x d_n x 2 shape
         coords = 2 * coords - 1
         coords = coords @ self.positional_encoding_gaussian_matrix
-        coords = 2 * np.pi * coords
+        coords = 2 * math.pi * coords
         # Outputs d_1 x ... x d_n x C shape
         return torch.cat([torch.sin(coords), torch.cos(coords)], dim=-1)
 
@@ -866,7 +792,6 @@ class Block(nn.Module):
         norm_layer: type[nn.Module] = nn.LayerNorm,
         act_layer: type[nn.Module] = nn.GELU,
         use_rel_pos: bool = False,
-        rel_pos_zero_init: bool = True,
         window_size: int = 0,
         input_size: tuple[int, int] | None = None,
     ) -> None:
@@ -884,7 +809,6 @@ class Block(nn.Module):
             norm_layer (type[nn.Module]): Type of normalization layer to use.
             act_layer (type[nn.Module]): Type of activation function to use in the MLP block.
             use_rel_pos (bool): If True, uses relative positional embeddings in attention.
-            rel_pos_zero_init (bool): If True, initializes relative positional parameters to zero.
             window_size (int): Size of attention window. If 0, uses global attention.
             input_size (tuple[int, int] | None): Input resolution for calculating relative positional parameter size.
         """
@@ -895,7 +819,6 @@ class Block(nn.Module):
             num_heads=num_heads,
             qkv_bias=qkv_bias,
             use_rel_pos=use_rel_pos,
-            rel_pos_zero_init=rel_pos_zero_init,
             input_size=input_size if window_size == 0 else (window_size, window_size),
         )
 
@@ -954,7 +877,6 @@ class REAttention(nn.Module):
         num_heads: int = 8,
         qkv_bias: bool = True,
         use_rel_pos: bool = False,
-        rel_pos_zero_init: bool = True,
         input_size: tuple[int, int] | None = None,
     ) -> None:
         """Initialize a Relative Position Attention module for transformer-based architectures.
@@ -967,7 +889,6 @@ class REAttention(nn.Module):
             num_heads (int): Number of attention heads.
             qkv_bias (bool): If True, adds a learnable bias to query, key, value projections.
             use_rel_pos (bool): If True, uses relative positional encodings.
-            rel_pos_zero_init (bool): If True, initializes relative positional parameters to zero.
             input_size (tuple[int, int] | None): Input resolution for calculating relative positional parameter size.
                 Required if use_rel_pos is True.
         """

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ultralytics.utils import LOGGER
+from ultralytics.utils import LINUX, LOGGER, cpu_threads
 from ultralytics.utils.checks import check_requirements
 
 from .base import BaseBackend
@@ -36,10 +36,12 @@ class NCNNBackend(BaseBackend):
         # Setup Vulkan if available
         if isinstance(self.device, str) and self.device.startswith("vulkan"):
             self.net.opt.use_vulkan_compute = True
-            self.net.set_vulkan_device(int(self.device.split(":")[1]))
+            self.net.set_vulkan_device(int(self.device.partition(":")[2] or 0))
             self.device = torch.device("cpu")
         else:
             self.net.opt.use_vulkan_compute = False
+        if LINUX:  # NCNN sizes its default to host cores
+            self.net.opt.num_threads = min(8, cpu_threads(self.net.opt.num_threads))
 
         w = Path(weight)
         if not w.is_file():

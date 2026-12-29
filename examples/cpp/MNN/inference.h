@@ -16,7 +16,7 @@ namespace yolo {
 struct Config {
     std::string model_path = "yolo26n.mnn";
     float conf = 0.25f;  // confidence threshold
-    float iou = 0.45f;   // NMS IoU threshold (grid models only)
+    float iou = 0.5f;    // NMS IoU threshold (grid models only)
     int threads = 4;     // CPU threads
 };
 
@@ -28,6 +28,8 @@ class Predictor {
    public:
     explicit Predictor(const Config& config);
     ~Predictor();
+    Predictor(const Predictor&) = delete;
+    Predictor& operator=(const Predictor&) = delete;
 
     Task task() const { return task_; }
     const std::vector<std::string>& names() const { return names_; }
@@ -36,7 +38,7 @@ class Predictor {
     std::vector<Result> predict(const cv::Mat& image, cv::Mat& semantic);
 
    private:
-    void load_metadata(const std::string& biz_code, const std::vector<std::vector<int64_t>>& output_shapes);
+    void load_metadata(const std::string& biz_code);
 
     Config config_;
     int imgsz_ = 640;

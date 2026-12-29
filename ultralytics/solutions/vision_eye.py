@@ -33,7 +33,7 @@ class VisionEye(BaseSolution):
         """
         super().__init__(**kwargs)
         # Set the vision point where the system will view objects and draw tracks
-        self.vision_point = self.CFG["vision_point"]
+        self.vision_point = tuple(map(int, self.CFG["vision_point"]))  # cv2 draws at integer pixels
 
     def process(self, im0) -> SolutionResults:
         """Perform object detection, vision mapping, and annotation on the input image.
@@ -52,7 +52,7 @@ class VisionEye(BaseSolution):
             >>> results = vision_eye.process(frame)
             >>> print(f"Detected {results.total_tracks} objects")
         """
-        self.extract_tracks(im0)  # Extract tracks (bounding boxes, classes, and masks)
+        self.extract_tracks(im0)  # Extract tracks (bounding boxes and classes)
         annotator = SolutionAnnotator(im0, self.line_width)
 
         for cls, t_id, box, conf in zip(self.clss, self.track_ids, self.boxes, self.confs):

@@ -9,16 +9,18 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from ultralytics.utils import YAML
+from ultralytics.utils.checks import ONNXRUNTIME_BUILDS, check_requirements
 
 
 def _read_proto_map(file: Path, path: tuple[int, ...]) -> dict:
     """Read a protobuf ``map<string, string>`` at a nested field path, without importing the format's framework.
 
     Args:
-        file (Path): Path to the protobuf file, i.e. an ONNX or CoreML model.
+        file (Path): Path to the protobuf file, e.g. an ONNX or CoreML model.
         path (tuple[int, ...]): Field numbers to descend, the last holding the repeated ``key``/``value`` entries.
 
     Returns:
@@ -26,35 +28,37 @@ def _read_proto_map(file: Path, path: tuple[int, ...]) -> dict:
     """
     import mmap
 
-    def fields(buf):
-        """Yield ``(number, payload)`` for each length-delimited field of a message, stepping over varint fields."""
-        i = 0
+    with open(file, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
 
-        def varint():
-            """Decode the base-128 varint at the current offset."""
-            nonlocal i
-            v = shift = 0
-            while buf[i] & 0x80:
-                v, i, shift = v | (buf[i] & 0x7F) << shift, i + 1, shift + 7
-            v, i = v | buf[i] << shift, i + 1
-            return v
+        def fields(start: int, end: int):
+            """Yield ``(number, (start, end))`` for each length-delimited field, stepping over varint fields."""
+            i = start
 
-        while i < len(buf):
-            tag = varint()
-            if tag & 7 == 0:  # varint field, i.e. ONNX ir_version
-                varint()
-            elif tag & 7 == 2:  # length-delimited field, i.e. a nested message, string or weights blob
-                n = varint()
-                yield tag >> 3, buf[i : i + n]  # a memoryview slice, so a large payload is never copied
-                i += n
-            else:
-                return  # these protos carry no fixed-width fields
+            def varint():
+                """Decode the base-128 varint at the current offset."""
+                nonlocal i
+                v = shift = 0
+                while buf[i] & 0x80:
+                    v, i, shift = v | (buf[i] & 0x7F) << shift, i + 1, shift + 7
+                v, i = v | buf[i] << shift, i + 1
+                return v
 
-    with open(file, "rb") as f:
-        messages = [memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))]
-    for number in path:
-        messages = [payload for m in messages for n, payload in fields(m) if n == number]
-    return {bytes(e[1]).decode(): bytes(e.get(2, b"")).decode() for e in map(dict, map(fields, messages))}
+            while i < end:
+                tag = varint()
+                if tag & 7 == 0:  # varint field, i.e. ONNX ir_version
+                    varint()
+                elif tag & 7 == 2:  # length-delimited field, i.e. a nested message, string or weights blob
+                    n = varint()
+                    yield tag >> 3, (i, min(i + n, end))  # offset slice, so a large payload is never copied
+                    i += n
+                else:
+                    return  # these protos carry no fixed-width fields
+
+        spans = [(0, len(buf))]
+        for number in path:
+            spans = [span for s, e in spans for n, span in fields(s, e) if n == number]
+        entries = (dict(fields(*s)) for s in spans)
+        return {buf[slice(*e[1])].decode(): buf[slice(*e.get(2, (0, 0)))].decode() for e in entries}
 
 
 class BaseBackend(ABC):
@@ -70,7 +74,7 @@ class BaseBackend(ABC):
         nhwc (bool): Whether the model expects NHWC input format instead of NCHW.
         stride (int): Model stride, typically 32 for YOLO models.
         names (dict): Dictionary mapping class indices to class names.
-        task (str | None): The task type (detect, segment, semantic, classify, pose, obb).
+        task (str | None): The task type (detect, segment, semantic, depth, classify, pose, obb).
         batch (int): Batch size for inference.
         imgsz (tuple): Input image size as (height, width).
         channels (int): Number of input channels, typically 3 for RGB.
@@ -81,11 +85,11 @@ class BaseBackend(ABC):
         metadata (dict): Model metadata dictionary containing export configuration.
     """
 
-    def __init__(self, weight: str | torch.nn.Module, device: torch.device | str, fp16: bool = False):
+    def __init__(self, weight: str | Path | torch.nn.Module, device: torch.device | str, fp16: bool = False):
         """Initialize the base backend with common attributes and load the model.
 
         Args:
-            weight (str | torch.nn.Module): Path to the model weights file or a PyTorch module instance.
+            weight (str | Path | torch.nn.Module): Path to the model weights file or a PyTorch module instance.
             device (torch.device | str): Device to run inference on (e.g., 'cpu', 'cuda:0').
             fp16 (bool): Whether to use FP16 half-precision inference.
         """
@@ -105,11 +109,11 @@ class BaseBackend(ABC):
         self.load_model(weight)
 
     @abstractmethod
-    def load_model(self, weight: str | torch.nn.Module) -> None:
+    def load_model(self, weight: str | Path | torch.nn.Module) -> None:
         """Load the model from a weights file or module instance.
 
         Args:
-            weight (str | torch.nn.Module): Path to model weights or a PyTorch module.
+            weight (str | Path | torch.nn.Module): Path to model weights or a PyTorch module.
         """
         raise NotImplementedError
 
@@ -126,9 +130,7 @@ class BaseBackend(ABC):
         raise NotImplementedError
 
     def __call__(self, *args, **kwargs) -> Any:
-        """Allow the backend instance to be called directly to perform inference, forwarding arguments to the `forward`
-        method.
-        """
+        """Run inference by forwarding all arguments to `forward`."""
         return self.forward(*args, **kwargs)
 
     @staticmethod
@@ -154,10 +156,10 @@ class BaseBackend(ABC):
         """Read Ultralytics metadata from an export without loading it or importing its framework.
 
         Single-file formats embed metadata in a length-prefixed JSON header (``.engine``), a zip entry
-        (``.torchscript``, ``.tflite``) or protobuf string map entries (``.onnx``, ``.mlpackage``), and every other
-        format writes a ``metadata.yaml`` sidecar beside or inside the export. Core AI has its own
-        ``metadata.json`` inside the ``.aimodel`` asset. MNN keeps it in a flatbuffer
-        ``bizCode`` field and Triton serves it over HTTP, so neither is read here.
+        (``.torchscript``, ``.pt2``, ``.tflite``) or protobuf string map entries (``.onnx``, ``.pb``, ``.mlpackage``), and
+        every other format writes a ``metadata.yaml`` sidecar beside or inside the export. Core AI has its own
+        ``metadata.json`` inside the ``.aimodel`` asset and MNN its flatbuffer ``bizCode`` string. Triton serves it over
+        HTTP, so it is not read here.
 
         Args:
             file (str | Path): Path to an exported model file or directory.
@@ -168,28 +170,73 @@ class BaseBackend(ABC):
         import zipfile
 
         p = Path(file)
+        suffix = p.suffix.lower()
         try:
-            if p.suffix == ".engine":  # 4-byte little-endian length then that many bytes of JSON
+            if suffix == ".engine":  # 4-byte little-endian length then that many bytes of JSON
                 return BaseBackend.engine_header(p)[1]
-            if p.suffix in {".tflite", ".torchscript"}:  # metadata appended to or saved inside the model zip
+            if suffix in {".tflite", ".torchscript", ".pt2"}:  # metadata appended to or saved inside the model zip
                 with zipfile.ZipFile(p) as z:
                     names = z.namelist()
                     if "metadata.json" in names:  # litert-torch and single-file tflite exports
                         return json.loads(z.read("metadata.json"))
-                    name = next((n for n in names if n.endswith("extra/config.txt")), None)  # torch.jit extra file
-                    return json.loads(z.read(name)) if name else ast.literal_eval(z.read(names[0]).decode())
-            if p.suffix == ".onnx" or p.name.endswith("_imx_model"):  # IMX packages its ONNX in a directory
+                    if suffix == ".tflite":
+                        return ast.literal_eval(z.read(names[0]).decode())
+                    return json.loads(z.read(next(n for n in names if n.endswith("extra/config.txt"))))
+            if suffix in {".onnx", ".pb"} or p.name.lower().endswith(
+                ("_imx_model", "_xilinx_model")
+            ):  # ONNX, also packaged in a directory, or a frozen graph with ONNX metadata_props appended
                 return _read_proto_map(next(p.glob("*.onnx")) if p.is_dir() else p, (14,))  # metadata_props
-            if p.suffix in {".mlpackage", ".mlmodel"}:  # description.metadata.userDefined
+            if suffix in {".mlpackage", ".mlmodel"}:  # description.metadata.userDefined
                 return _read_proto_map(next(p.rglob("*.mlmodel")) if p.is_dir() else p, (2, 100, 100))
-            if p.suffix == ".aimodel":  # Core AI keeps it in the asset's own metadata.json
-                return json.loads((p / "metadata.json").read_text()).get("creatorDefinedMetadata", {})
+            if suffix == ".mnn":  # flatbuffer root table Net, whose field 0 is the bizCode string
+                import mmap
+                import struct
+
+                with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as b:
+                    table = struct.unpack_from("<I", b)[0]
+                    field = table + struct.unpack_from("<H", b, table - struct.unpack_from("<i", b, table)[0] + 4)[0]
+                    s = field + struct.unpack_from("<I", b, field)[0]
+                    return json.loads(b[s + 4 : s + 4 + struct.unpack_from("<I", b, s)[0]])
+            if suffix == ".aimodel":  # Core AI keeps it in the asset's own metadata.json
+                return json.loads((p / "metadata.json").read_bytes()).get("creatorDefinedMetadata", {})
             sidecar = (p if p.is_dir() else p.parent) / "metadata.yaml"  # openvino, ncnn, paddle, saved_model, ...
-            if p.suffix == ".pb":  # a frozen graph keeps its metadata in the sibling saved_model directory
-                sidecar = next(p.resolve().parent.rglob(f"{p.stem}_saved_model*/metadata.yaml"), sidecar)
             return YAML.load(sidecar) if sidecar.exists() else {}
         except Exception:  # a third-party, truncated or metadata-less artifact
             return {}
+
+    def load_tail(self, file: Path) -> None:
+        """Load the ``tail.onnx`` beside an INT8 NPU model, which decodes its head outputs on the host in FP32.
+
+        Args:
+            file (Path): Path to the NPU model file.
+        """
+        self.tail = None
+        if (file.parent / "tail.onnx").is_file():
+            check_requirements([ONNXRUNTIME_BUILDS])
+            import onnxruntime
+
+            self.tail = onnxruntime.InferenceSession(str(file.parent / "tail.onnx"), providers=["CPUExecutionProvider"])
+
+    def run_tail(self, y: list) -> list:
+        """Decode NPU head outputs with ``tail.onnx`` one image at a time, since the tail graph has batch size 1.
+
+        Args:
+            y (list): NPU outputs, in the order of the ``tail.onnx`` inputs.
+
+        Returns:
+            (list): Decoded outputs, or ``y`` unchanged when the model has no ``tail.onnx``.
+        """
+        if not self.tail:
+            return y
+        feeds = [
+            {t.name: v[i : i + 1].astype(np.float32, copy=False) for t, v in zip(self.tail.get_inputs(), y)}
+            for i in range(len(y[0]))
+        ]
+        return (
+            self.tail.run(None, feeds[0])
+            if len(feeds) == 1
+            else [np.concatenate(x) for x in zip(*(self.tail.run(None, f) for f in feeds))]
+        )
 
     def apply_metadata(self, metadata: dict | None) -> None:
         """Process and apply model metadata to backend attributes.
@@ -220,3 +267,21 @@ class BaseBackend(ABC):
         # Apply all metadata fields as backend attributes
         for k, v in metadata.items():
             setattr(self, k, v)
+
+    def denormalize(self, x, w: int, h: int, end2end: bool = False) -> None:
+        """Scale box and pose keypoint coordinates normalized to [0, 1] by the input size to pixels, in place.
+
+        Args:
+            x (np.ndarray): Raw (B, 4 + nc + extra, N) prediction, or (B, N, 6 + extra) end2end prediction.
+            w (int): Input image width.
+            h (int): Input image height.
+            end2end (bool): Whether `x` is an end2end prediction with channels last.
+        """
+        if end2end:
+            x = x.transpose(0, 2, 1)  # channels-first view, so the scaling below writes through to the output
+        x[:, 0:4:2] *= w
+        x[:, 1:4:2] *= h
+        if self.task == "pose":  # keypoints follow the box and class scores, or the box, score and class if end2end
+            nd, i = self.kpt_shape[1], 6 if end2end else 4 + len(self.names)
+            x[:, i::nd] *= w
+            x[:, i + 1 :: nd] *= h

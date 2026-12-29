@@ -9,12 +9,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ultralytics.utils import LOGGER, RANK, SETTINGS, TESTS_RUNNING, env_bool, ops
-from ultralytics.utils.metrics import ClassifyMetrics, DetMetrics, OBBMetrics, PoseMetrics, SegmentMetrics
+from ultralytics.utils import LOGGER, RANK, TESTS_RUNNING, env_bool, ops
 
 try:
     assert not TESTS_RUNNING  # do not log pytest
-    assert SETTINGS["comet"] is True  # verify integration is enabled
     import comet_ml
 
     assert hasattr(comet_ml, "__version__")  # verify package is not directory
@@ -25,13 +23,6 @@ try:
     # Ensures certain logging functions only run for supported tasks
     COMET_SUPPORTED_TASKS = ["detect", "segment"]
 
-    # Names of plots created by Ultralytics that are logged to Comet
-    CONFUSION_MATRIX_PLOT_NAMES = "confusion_matrix", "confusion_matrix_normalized"
-    EVALUATION_PLOT_NAMES = "F1_curve", "P_curve", "R_curve", "PR_curve"
-    LABEL_PLOT_NAMES = ["labels"]
-    SEGMENT_METRICS_PLOT_PREFIX = "Box", "Mask"
-    POSE_METRICS_PLOT_PREFIX = "Box", "Pose"
-    DETECTION_METRICS_PLOT_PREFIX = ["Box"]
     RESULTS_TABLE_NAME = "results.csv"
     ARGS_YAML_NAME = "args.yaml"
 
@@ -54,11 +45,6 @@ def _get_comet_mode() -> str:
         return comet_mode
 
     return "online"
-
-
-def _get_comet_model_name() -> str:
-    """Return the Comet model name from environment variable or default to 'Ultralytics'."""
-    return os.getenv("COMET_MODEL_NAME", "Ultralytics")
 
 
 def _get_eval_batch_logging_interval() -> int:
@@ -105,7 +91,7 @@ def _resume_or_create_experiment(args: SimpleNamespace) -> None:
         os.environ["COMET_START_ONLINE"] = "1" if comet_mode != "offline" else "0"
 
     try:
-        _project_name = os.getenv("COMET_PROJECT_NAME", args.project)
+        _project_name = str(p) if (p := os.getenv("COMET_PROJECT_NAME") or args.project) else None
         experiment = comet_ml.start(project_name=_project_name)
         experiment.log_parameters(vars(args))
         experiment.log_others(
@@ -133,14 +119,13 @@ def _fetch_trainer_metadata(trainer) -> dict:
     """
     curr_epoch = trainer.epoch + 1
 
-    train_num_steps_per_epoch = len(trainer.train_loader.dataset) // trainer.batch_size
+    train_num_steps_per_epoch = len(trainer.train_loader)
     curr_step = curr_epoch * train_num_steps_per_epoch
     final_epoch = curr_epoch == trainer.epochs
 
     save = trainer.args.save
     save_period = trainer.args.save_period
-    save_interval = curr_epoch % save_period == 0
-    save_assets = save and save_period > 0 and save_interval and not final_epoch
+    save_assets = save and save_period > 0 and curr_epoch % save_period == 0 and not final_epoch
 
     return {"curr_epoch": curr_epoch, "curr_step": curr_step, "save_assets": save_assets, "final_epoch": final_epoch}
 
@@ -160,7 +145,7 @@ def _scale_bounding_box_to_original_image_shape(
         ratio_pad (tuple): Ratio and padding information for scaling.
 
     Returns:
-        (list[float]): Scaled bounding box coordinates in xywh format with top-left corner adjustment.
+        (list[float]): Scaled bounding box as [x_min, y_min, width, height] in original image pixels.
     """
     resized_image_height, resized_image_width = resized_image_shape
 
@@ -170,7 +155,7 @@ def _scale_bounding_box_to_original_image_shape(
     box = ops.scale_boxes(resized_image_shape, box, original_image_shape, ratio_pad)
     # Convert bounding box format from xyxy to xywh for Comet logging
     box = ops.xyxy2xywh(box)
-    # Adjust xy center to correspond top-left corner
+    # Adjust xy center to the top-left corner
     box[:2] -= box[2:] / 2
     box = box.tolist()
 
@@ -234,7 +219,8 @@ def _format_prediction_annotations(image_path, metadata, class_label_map=None, c
 
     Args:
         image_path (Path): Path to the image file.
-        metadata (dict): Prediction metadata containing bounding boxes and class information.
+        metadata (dict): Mapping from image ID to a list of COCO-style prediction dicts with 'bbox', 'score',
+            'category_id', and optional 'segmentation' keys.
         class_label_map (dict, optional): Mapping from class indices to class names.
         class_map (dict, optional): Additional class mapping for label conversion.
 
@@ -281,11 +267,11 @@ def _format_prediction_annotations(image_path, metadata, class_label_map=None, c
     return {"name": "prediction", "data": data}
 
 
-def _extract_segmentation_annotation(segmentation_raw: str, decode: Callable) -> list[list[Any]] | None:
+def _extract_segmentation_annotation(segmentation_raw: dict, decode: Callable) -> list[list[Any]] | None:
     """Extract segmentation annotation from compressed segmentations as list of polygons.
 
     Args:
-        segmentation_raw (str): Raw segmentation data in compressed format.
+        segmentation_raw (dict): Raw segmentation data in compressed COCO RLE format with 'size' and 'counts' keys.
         decode (Callable): Function to decode the compressed segmentation data.
 
     Returns:
@@ -313,7 +299,8 @@ def _fetch_annotations(img_idx, image_path, batch, prediction_metadata_map, clas
         class_map (dict): Additional class mapping for label conversion.
 
     Returns:
-        (list | None): List of annotation dictionaries or None if no annotations exist.
+        (list[list[dict]] | None): A single-element list wrapping the image's annotation dictionaries, or None if no
+            annotations exist.
     """
     ground_truth_annotations = _format_ground_truth_annotations_for_detection(
         img_idx, image_path, batch, class_label_map
@@ -340,10 +327,11 @@ def _create_prediction_metadata_map(model_predictions) -> dict:
 
 def _log_confusion_matrix(experiment, trainer, curr_step, curr_epoch) -> None:
     """Log the confusion matrix to Comet experiment."""
-    conf_mat = trainer.validator.confusion_matrix.matrix
-    names = [*list(trainer.data["names"].values()), "background"]
+    if (cm := trainer.validator.confusion_matrix) is None:  # e.g. depth has no confusion matrix
+        return
+    names = [*cm.names.values(), "background"][: len(cm.matrix)]
     experiment.log_confusion_matrix(
-        matrix=conf_mat, labels=names, max_categories=len(names), epoch=curr_epoch, step=curr_step
+        matrix=cm.matrix.T, labels=names, max_categories=len(names), epoch=curr_epoch, step=curr_step
     )
 
 
@@ -355,7 +343,7 @@ def _log_images(experiment, image_paths, curr_step: int | None, annotations=None
 
     Args:
         experiment (comet_ml.CometExperiment): The Comet ML experiment to log images to.
-        image_paths (list[Path]): List of paths to images that will be logged.
+        image_paths (Iterable[Path]): Paths to images that will be logged, e.g. a list or a glob generator.
         curr_step (int | None): Current training step/iteration for tracking in the experiment timeline.
         annotations (list[list[dict]], optional): Nested list of annotation dictionaries for each image. Each annotation
             contains visualization data like bounding boxes, labels, and confidence scores.
@@ -431,56 +419,29 @@ def _log_image_predictions(experiment, validator, curr_step) -> None:
 
 
 def _log_plots(experiment, trainer) -> None:
-    """Log evaluation plots and label plots for the experiment.
-
-    This function logs various evaluation plots and confusion matrices to the experiment tracking system. It handles
-    different types of metrics (SegmentMetrics, PoseMetrics, DetMetrics, OBBMetrics) and logs the appropriate plots for
-    each type.
+    """Log the evaluation curves, confusion matrices and label plots that training wrote to the experiment.
 
     Args:
         experiment (comet_ml.CometExperiment): The Comet ML experiment to log plots to.
-        trainer (ultralytics.engine.trainer.BaseTrainer): The trainer object containing validation metrics and save
-            directory information.
+        trainer (ultralytics.engine.trainer.BaseTrainer): The trainer object whose save directory holds the plots.
 
     Examples:
         >>> from ultralytics.utils.callbacks.comet import _log_plots
         >>> _log_plots(experiment, trainer)
     """
-    plot_filenames = None
-    if isinstance(trainer.validator.metrics, SegmentMetrics):
-        plot_filenames = [
-            trainer.save_dir / f"{prefix}{plots}.png"
-            for plots in EVALUATION_PLOT_NAMES
-            for prefix in SEGMENT_METRICS_PLOT_PREFIX
-        ]
-    elif isinstance(trainer.validator.metrics, PoseMetrics):
-        plot_filenames = [
-            trainer.save_dir / f"{prefix}{plots}.png"
-            for plots in EVALUATION_PLOT_NAMES
-            for prefix in POSE_METRICS_PLOT_PREFIX
-        ]
-    elif isinstance(trainer.validator.metrics, (DetMetrics, OBBMetrics)):
-        plot_filenames = [
-            trainer.save_dir / f"{prefix}{plots}.png"
-            for plots in EVALUATION_PLOT_NAMES
-            for prefix in DETECTION_METRICS_PLOT_PREFIX
-        ]
-
-    if plot_filenames is not None:
-        _log_images(experiment, plot_filenames, None)
-
-    confusion_matrix_filenames = [trainer.save_dir / f"{plots}.png" for plots in CONFUSION_MATRIX_PLOT_NAMES]
-    _log_images(experiment, confusion_matrix_filenames, None)
-
-    if not isinstance(trainer.validator.metrics, ClassifyMetrics):
-        label_plot_filenames = [trainer.save_dir / f"{labels}.jpg" for labels in LABEL_PLOT_NAMES]
-        _log_images(experiment, label_plot_filenames, None)
+    paths = [p for p in (*trainer.plots, *trainer.validator.plots) if "batch" not in p.name]
+    _log_images(experiment, paths, None)
 
 
 def _log_model(experiment, trainer) -> None:
     """Log the best-trained model to Comet.ml."""
-    model_name = _get_comet_model_name()
-    experiment.log_model(model_name, file_or_folder=str(trainer.best), file_name="best.pt", overwrite=True)
+    if trainer.best and trainer.best.exists():
+        experiment.log_model(
+            os.getenv("COMET_MODEL_NAME", "Ultralytics"),
+            file_or_folder=str(trainer.best),
+            file_name="best.pt",
+            overwrite=True,
+        )
 
 
 def _log_image_batches(experiment, trainer, curr_step: int) -> None:
@@ -489,38 +450,27 @@ def _log_image_batches(experiment, trainer, curr_step: int) -> None:
     _log_images(experiment, trainer.save_dir.glob("val_batch*.jpg"), curr_step)
 
 
-def _log_asset(experiment, asset_path) -> None:
-    """Logs a specific asset file to the given experiment.
+def on_pretrain_routine_end(trainer) -> None:
+    """Create or resume a CometML experiment at the end of training setup, after the dataset check.
 
-    This function facilitates logging an asset, such as a file, to the provided
-    experiment. It enables integration with experiment tracking platforms.
-
-    Args:
-        experiment (comet_ml.CometExperiment): The experiment instance to which the asset will be logged.
-        asset_path (Path): The file path of the asset to log.
+    Only an experiment created here is ended, as crashed if training raises before on_train_end. An experiment the user
+    started is logged into and left running.
     """
-    experiment.log_asset(asset_path)
-
-
-def _log_table(experiment, table_path) -> None:
-    """Logs a table to the provided experiment.
-
-    This function is used to log a table file to the given experiment. The table is identified by its file path.
-
-    Args:
-        experiment (comet_ml.CometExperiment): The experiment object where the table file will be logged.
-        table_path (Path): The file path of the table to be logged.
-    """
-    experiment.log_table(str(table_path))
-
-
-def on_pretrain_routine_start(trainer) -> None:
-    """Create or resume a CometML experiment at the start of a YOLO pre-training routine."""
+    global _comet_image_prediction_count
+    _comet_image_prediction_count = 0
+    running = comet_ml.get_running_experiment()
     _resume_or_create_experiment(trainer.args)
+    if (experiment := comet_ml.get_running_experiment()) is not running:
+        trainer.add_callback("on_train_end", lambda _: experiment.end())
+        # mark crashed as comet_ml's excepthook would, which runs after teardown; no effect once on_train_end ended it
+        trainer.add_callback(
+            "teardown",
+            lambda _: experiment._report_experiment_error("Training failed", has_crashed=True) or experiment.end(),
+        )
 
 
 def on_train_epoch_end(trainer) -> None:
-    """Log metrics and save batch images at the end of training epochs."""
+    """Log training loss metrics at the end of each training epoch."""
     experiment = comet_ml.get_running_experiment()
     if not experiment:
         return
@@ -533,11 +483,11 @@ def on_train_epoch_end(trainer) -> None:
 
 
 def on_fit_epoch_end(trainer) -> None:
-    """Log model assets at the end of each epoch during training.
+    """Log metrics and, on save intervals, model assets at the end of each fit epoch.
 
-    This function is called at the end of each training epoch to log metrics, learning rates, and model information to a
-    Comet ML experiment. It also logs model assets, confusion matrices, and image predictions based on configuration
-    settings.
+    This function is called at the end of each fit epoch (train + val) to log metrics, learning rates, and model
+    information to a Comet ML experiment. It also logs model assets, confusion matrices, and image predictions based on
+    configuration settings.
 
     The function retrieves the current Comet ML experiment and logs various training metrics. If it's the first epoch,
     it also logs model information. On specified save intervals, it logs the model, confusion matrix (if enabled), and
@@ -577,7 +527,7 @@ def on_fit_epoch_end(trainer) -> None:
 
 
 def on_train_end(trainer) -> None:
-    """Perform operations at the end of training."""
+    """Log the final model, plots, confusion matrix, image predictions, results table, and args."""
     experiment = comet_ml.get_running_experiment()
     if not experiment:
         return
@@ -592,27 +542,23 @@ def on_train_end(trainer) -> None:
         _log_plots(experiment, trainer)
 
     _log_confusion_matrix(experiment, trainer, curr_step, curr_epoch)
-    _log_image_predictions(experiment, trainer.validator, curr_step)
+    if _should_log_image_predictions():
+        _log_image_predictions(experiment, trainer.validator, curr_step)
     _log_image_batches(experiment, trainer, curr_step)
     # log results table
     table_path = trainer.save_dir / RESULTS_TABLE_NAME
     if table_path.exists():
-        _log_table(experiment, table_path)
+        experiment.log_table(str(table_path))
 
     # log arguments YAML
     args_path = trainer.save_dir / ARGS_YAML_NAME
     if args_path.exists():
-        _log_asset(experiment, args_path)
-
-    experiment.end()
-
-    global _comet_image_prediction_count
-    _comet_image_prediction_count = 0
+        experiment.log_asset(args_path)
 
 
 callbacks = (
     {
-        "on_pretrain_routine_start": on_pretrain_routine_start,
+        "on_pretrain_routine_end": on_pretrain_routine_end,
         "on_train_epoch_end": on_train_epoch_end,
         "on_fit_epoch_end": on_fit_epoch_end,
         "on_train_end": on_train_end,

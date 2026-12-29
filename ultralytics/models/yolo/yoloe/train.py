@@ -3,27 +3,25 @@
 from __future__ import annotations
 
 from copy import copy, deepcopy
-from pathlib import Path
 
 import torch
 
-from ultralytics.data import YOLOConcatDataset, build_yolo_dataset
 from ultralytics.data.augment import LoadVisualPrompt
 from ultralytics.models.yolo.detect import DetectionTrainer, DetectionValidator
 from ultralytics.models.yolo.segment import SegmentationValidator
 from ultralytics.nn.tasks import YOLOEModel, YOLOESegModel
-from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK
-from ultralytics.utils.torch_utils import unwrap_model
+from ultralytics.utils import DEFAULT_CFG, RANK
 
+from ..world import WorldTrainer
 from ..world.train_world import WorldTrainerFromScratch
 from .val import YOLOEDetectValidator, YOLOESegValidator
 
 
-class YOLOETrainer(DetectionTrainer):
+class YOLOETrainer(WorldTrainer):
     """A trainer class for YOLOE object detection models.
 
-    This class extends DetectionTrainer to provide specialized training functionality for YOLOE models, including custom
-    model initialization, validation, and dataset building with multi-modal support.
+    This class extends WorldTrainer to provide specialized training functionality for YOLOE models, including custom
+    model initialization, validation, and cached text embeddings for multi-modal training.
 
     Attributes:
         loss_names (tuple): Names of loss components, derived from the loss dict returned by the criterion.
@@ -31,7 +29,6 @@ class YOLOETrainer(DetectionTrainer):
     Methods:
         get_model: Initialize and return a task-appropriate YOLOE model.
         get_validator: Return a task-appropriate YOLOE validator.
-        build_dataset: Build YOLO dataset with multi-modal support for training.
     """
 
     def __init__(self, cfg=DEFAULT_CFG, overrides: dict | None = None, _callbacks: dict | None = None):
@@ -42,31 +39,27 @@ class YOLOETrainer(DetectionTrainer):
             overrides (dict, optional): Dictionary of parameter overrides for the default configuration.
             _callbacks (dict, optional): Dictionary of callback functions to be applied during training.
         """
-        if overrides is None:
-            overrides = {}
-        assert not overrides.get("compile"), f"Training with 'model={overrides['model']}' requires 'compile=False'"
-        overrides["overlap_mask"] = False
-        super().__init__(cfg, overrides, _callbacks)
+        super().__init__(cfg, {**(overrides or {}), "overlap_mask": False}, _callbacks)
 
-    def get_model(self, cfg=None, weights=None, verbose: bool = True):
+    def get_model(self, cfg: dict | str | None = None, weights: torch.nn.Module | None = None, verbose: bool = True):
         """Return a task-appropriate YOLOE model initialized with the specified configuration and weights.
 
         Args:
             cfg (dict | str, optional): Model configuration. Can be a dictionary containing a 'yaml_file' key, a direct
                 path to a YAML file, or None to use default configuration.
-            weights (str | Path, optional): Path to pretrained weights file to load into the model.
+            weights (torch.nn.Module, optional): Pretrained model whose weights are loaded into the new model.
             verbose (bool): Whether to display model information during initialization.
 
         Returns:
             (YOLOEModel | YOLOESegModel): The initialized YOLOE model.
 
         Notes:
-            - The number of classes (nc) is hard-coded to a maximum of 80 following the official configuration.
+            - The number of classes (nc) is capped at 80 following the official configuration.
             - The nc parameter here represents the maximum number of different text samples in one image,
               rather than the actual number of classes.
         """
         # NOTE: This `nc` here is the max number of different text samples in one image, rather than the actual `nc`.
-        # NOTE: Following the official config, nc hard-coded to 80 for now.
+        # NOTE: Following the official config, nc is capped at 80 for now.
         model = (YOLOESegModel if self.args.task == "segment" else YOLOEModel)(
             cfg["yaml_file"] if isinstance(cfg, dict) else cfg,
             ch=self.data["channels"],
@@ -83,22 +76,6 @@ class YOLOETrainer(DetectionTrainer):
         validator = YOLOESegValidator if self.args.task == "segment" else YOLOEDetectValidator
         return validator(self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks)
 
-    def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
-        """Build YOLO Dataset.
-
-        Args:
-            img_path (str): Path to the folder containing images.
-            mode (str): 'train' mode or 'val' mode, users are able to customize different augmentations for each mode.
-            batch (int, optional): Size of batches, this is for rectangular training.
-
-        Returns:
-            (Dataset): YOLO dataset configured for training or validation.
-        """
-        gs = max(int(unwrap_model(self.model).stride.max() if self.model else 0), 32)
-        return build_yolo_dataset(
-            self.args, img_path, batch, self.data, mode=mode, rect=mode == "val", stride=gs, multi_modal=mode == "train"
-        )
-
 
 class YOLOEPETrainer(DetectionTrainer):
     """Fine-tune YOLOE model using linear probing approach.
@@ -111,12 +88,12 @@ class YOLOEPETrainer(DetectionTrainer):
         get_validator: Return a task-appropriate validator.
     """
 
-    def get_model(self, cfg=None, weights=None, verbose: bool = True):
+    def get_model(self, cfg: dict | str | None = None, weights: torch.nn.Module | None = None, verbose: bool = True):
         """Return a task-appropriate YOLOE model initialized with specified config and weights.
 
         Args:
             cfg (dict | str, optional): Model configuration.
-            weights (str, optional): Path to pretrained weights.
+            weights (torch.nn.Module): Pretrained model whose weights are loaded, required for linear probing.
             verbose (bool): Whether to display model information.
 
         Returns:
@@ -132,24 +109,18 @@ class YOLOEPETrainer(DetectionTrainer):
         del model.model[-1].savpe
 
         assert weights is not None, "Pretrained weights must be provided for linear probing."
-        if weights:
-            model.load(weights)
-
-        model.eval()
         names = list(self.data["names"].values())
-        # NOTE: `get_text_pe` related to text model and YOLOEDetect.reprta,
-        # it'd get correct results as long as loading proper pretrained weights.
-        tpe = model.get_text_pe(names)
-        model.set_classes(names, tpe)
-        model.model[-1].fuse(model.pe)  # fuse text embeddings to classify head
-        model.model[-1].cv3[0][2] = deepcopy(model.model[-1].cv3[0][2]).requires_grad_(True)
-        model.model[-1].cv3[1][2] = deepcopy(model.model[-1].cv3[1][2]).requires_grad_(True)
-        model.model[-1].cv3[2][2] = deepcopy(model.model[-1].cv3[2][2]).requires_grad_(True)
-
-        if getattr(model.model[-1], "one2one_cv3", None) is not None:
-            model.model[-1].one2one_cv3[0][2] = deepcopy(model.model[-1].one2one_cv3[0][2]).requires_grad_(True)
-            model.model[-1].one2one_cv3[1][2] = deepcopy(model.model[-1].one2one_cv3[1][2]).requires_grad_(True)
-            model.model[-1].one2one_cv3[2][2] = deepcopy(model.model[-1].one2one_cv3[2][2]).requires_grad_(True)
+        model.eval()
+        if weights.model[-1].is_fused:  # resume or continued fine-tuning: build the fused head, then load into it
+            model.set_classes(names, torch.zeros(1, len(names), model.model[-1].embed))
+            model.model[-1].fuse(model.pe)
+        model.load(weights)
+        if not model.model[-1].is_fused:
+            model.get_vocab(names)  # fuse text embeddings to classify head
+        for name in ("cv3", "one2one_cv3"):
+            if (head := getattr(model.model[-1], name, None)) is not None:
+                for branch in head:
+                    branch[2] = deepcopy(branch[2]).requires_grad_(True)
 
         model.train()
 
@@ -166,51 +137,7 @@ class YOLOETrainerFromScratch(YOLOETrainer, WorldTrainerFromScratch):
 
     This trainer combines YOLOE training capabilities with world training features, enabling training from scratch with
     text embeddings and grounding datasets.
-
-    Methods:
-        build_dataset: Build datasets for training with grounding support.
-        generate_text_embeddings: Generate and cache text embeddings for training.
     """
-
-    def build_dataset(self, img_path: list[str] | str, mode: str = "train", batch: int | None = None):
-        """Build YOLO Dataset for training or validation.
-
-        This method constructs appropriate datasets based on the mode and input paths, handling both standard YOLO
-        datasets and grounding datasets with different formats.
-
-        Args:
-            img_path (list[str] | str): Path to the folder containing images or list of paths.
-            mode (str): 'train' mode or 'val' mode, allowing customized augmentations for each mode.
-            batch (int, optional): Size of batches, used for rectangular training/validation.
-
-        Returns:
-            (YOLOConcatDataset | Dataset): The constructed dataset for training or validation.
-        """
-        return WorldTrainerFromScratch.build_dataset(self, img_path, mode, batch)
-
-    def generate_text_embeddings(self, texts: list[str], batch: int, cache_dir: Path):
-        """Generate text embeddings for a list of text samples.
-
-        Args:
-            texts (list[str]): List of text samples to encode.
-            batch (int): Batch size for processing.
-            cache_dir (Path): Directory to save/load cached embeddings.
-
-        Returns:
-            (dict): Dictionary mapping text samples to their embeddings.
-        """
-        model = unwrap_model(self.model).text_model
-        cache_path = cache_dir / f"text_embeddings_{model.replace(':', '_').replace('/', '_')}.pt"
-        if cache_path.exists():
-            LOGGER.info(f"Reading existed cache from '{cache_path}'")
-            txt_map = torch.load(cache_path, map_location=self.device)
-            if sorted(txt_map.keys()) == sorted(texts):
-                return txt_map
-        LOGGER.info(f"Caching text embeddings to '{cache_path}'")
-        txt_feats = unwrap_model(self.model).get_text_pe(texts, batch, without_reprta=True, cache_clip_model=False)
-        txt_map = dict(zip(texts, txt_feats.squeeze(0)))
-        torch.save(txt_map, cache_path)
-        return txt_map
 
 
 class YOLOEPEFreeTrainer(YOLOEPETrainer, YOLOETrainerFromScratch):
@@ -225,15 +152,15 @@ class YOLOEPEFreeTrainer(YOLOEPETrainer, YOLOETrainerFromScratch):
     """
 
     def preprocess_batch(self, batch):
-        """Preprocess a batch of images for YOLOE training, adjusting formatting and dimensions as needed."""
+        """Preprocess a batch of images for prompt-free YOLOE training without adding text features."""
         return DetectionTrainer.preprocess_batch(self, batch)
 
-    def set_text_embeddings(self, datasets, batch: int):
+    def set_text_embeddings(self, datasets, batch: int | None):
         """No-op override for prompt-free training that does not require text embeddings.
 
         Args:
             datasets (list[Dataset]): List of datasets containing category names to process.
-            batch (int): Batch size for processing text embeddings.
+            batch (int | None): Batch size for processing text embeddings.
         """
 
 
@@ -256,22 +183,16 @@ class YOLOEVPTrainer(YOLOETrainerFromScratch):
             batch (int, optional): Size of batches, used for rectangular training/validation.
 
         Returns:
-            (YOLOConcatDataset | Dataset): YOLO dataset configured for training or validation, with visual prompts for
-                training mode.
+            (YOLOConcatDataset | Dataset): YOLO dataset configured for training or validation with visual prompts.
         """
         dataset = super().build_dataset(img_path, mode, batch)
-        if isinstance(dataset, YOLOConcatDataset):
-            for d in dataset.datasets:
-                d.transforms.append(LoadVisualPrompt())
-        else:
-            dataset.transforms.append(LoadVisualPrompt())
+        for d in getattr(dataset, "datasets", [dataset]):
+            d.transforms.append(LoadVisualPrompt())
         return dataset
 
     def _close_dataloader_mosaic(self):
         """Close mosaic augmentation and add visual prompt loading to the training dataset."""
         super()._close_dataloader_mosaic()
-        if isinstance(self.train_loader.dataset, YOLOConcatDataset):
-            for d in self.train_loader.dataset.datasets:
-                d.transforms.append(LoadVisualPrompt())
-        else:
-            self.train_loader.dataset.transforms.append(LoadVisualPrompt())
+        dataset = self.train_loader.dataset
+        for d in getattr(dataset, "datasets", [dataset]):
+            d.transforms.append(LoadVisualPrompt())

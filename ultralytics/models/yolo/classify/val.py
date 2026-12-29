@@ -12,7 +12,7 @@ from ultralytics.data import ClassificationDataset, build_dataloader
 from ultralytics.engine.validator import BaseValidator
 from ultralytics.utils import LOGGER, RANK
 from ultralytics.utils.metrics import ClassifyMetrics, ConfusionMatrix
-from ultralytics.utils.plotting import plot_images
+from ultralytics.utils.torch_utils import BLOCKING_TRANSFER_DEVICES
 
 
 class ClassificationValidator(BaseValidator):
@@ -48,29 +48,17 @@ class ClassificationValidator(BaseValidator):
         >>> args = dict(model="yolo26n-cls.pt", data="imagenet10")
         >>> validator = ClassificationValidator(args=args)
         >>> validator()
-
-    Notes:
-        Torchvision classification models can also be passed to the 'model' argument, i.e. model='resnet18'.
     """
 
-    def __init__(self, dataloader=None, save_dir=None, args=None, _callbacks: dict | None = None) -> None:
-        """Initialize ClassificationValidator with dataloader, save directory, and other parameters.
-
-        Args:
-            dataloader (torch.utils.data.DataLoader, optional): DataLoader to use for validation.
-            save_dir (str | Path, optional): Directory to save results.
-            args (dict, optional): Arguments containing model and validation configuration.
-            _callbacks (dict, optional): Dictionary of callback functions to be called during validation.
-        """
-        super().__init__(dataloader, save_dir, args, _callbacks)
-        self.targets = None
-        self.pred = None
-        self.args.task = "classify"
-        self.metrics = ClassifyMetrics()
+    task = "classify"
+    metrics_cls = ClassifyMetrics
+    targets = None
+    pred = None
 
     def get_desc(self) -> str:
         """Return a formatted string summarizing classification metrics."""
-        return ("%22s" + "%11s" * 2) % ("classes", "top1_acc", "top5_acc")
+        columns = ["mAP"] if (self.data or {}).get("multi_label") else ["top1_acc", "top5_acc"]
+        return ("%22s" + "%11s" * len(columns)) % ("classes", *columns)
 
     def init_metrics(self, model: torch.nn.Module) -> None:
         """Initialize confusion matrix, class names, and tracking containers for predictions and targets."""
@@ -78,14 +66,15 @@ class ClassificationValidator(BaseValidator):
         self.nc = len(model.names)
         self.pred = []
         self.targets = []
-        self.confusion_matrix = ConfusionMatrix(names=model.names, task="classify")
+        self.metrics.multi_label = (self.data or {}).get("multi_label", False)
+        if not self.metrics.multi_label:  # the matrix counts one class per image
+            self.confusion_matrix = ConfusionMatrix(names=model.names, task="classify")
 
     def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Preprocess input batch by moving data to device and converting to appropriate dtype."""
-        batch["img"] = batch["img"].to(self.device, non_blocking=self.device.type not in {"cpu", "mps"})
+        batch["img"] = batch["img"].to(self.device, non_blocking=self.device.type not in BLOCKING_TRANSFER_DEVICES)
         batch["img"] = batch["img"].half() if self.args.quantize == 16 else batch["img"].float()
-        batch["cls"] = batch["cls"].to(self.device, non_blocking=self.device.type not in {"cpu", "mps"})
-        return batch
+        return self.preprocess_targets(batch)
 
     def update_metrics(self, preds: torch.Tensor, batch: dict[str, Any]) -> None:
         """Update running metrics with model predictions and batch targets.
@@ -97,16 +86,19 @@ class ClassificationValidator(BaseValidator):
         Notes:
             This method appends the top-N predictions (sorted by confidence in descending order) to the
             prediction list for later evaluation. N is limited to the minimum of 5 and the number of classes.
+            Multi-label data keeps every class score instead.
         """
-        n5 = min(len(self.names), 5)
-        self.pred.append(preds.argsort(1, descending=True)[:, :n5].type(torch.int32).cpu())
-        self.targets.append(batch["cls"].type(torch.int32).cpu())
+        n5 = min(preds.shape[1], len(self.names), 5)
+        pred = preds.float() if self.metrics.multi_label else preds.topk(n5, dim=1).indices.type(torch.int32)
+        self.pred.append(pred.cpu())
+        self.targets.append(batch["cls"].cpu())
 
     def finalize_metrics(self) -> None:
         """Finalize metrics including confusion matrix and processing speed.
 
         Examples:
             >>> validator = ClassificationValidator()
+            >>> validator.init_metrics(model)  # model with a `names` attribute, e.g. YOLO("yolo26n-cls.pt").model
             >>> validator.pred = [torch.tensor([[0, 1, 2]])]  # Top-3 predictions for one sample
             >>> validator.targets = [torch.tensor([0])]  # Ground truth class
             >>> validator.finalize_metrics()
@@ -116,15 +108,11 @@ class ClassificationValidator(BaseValidator):
             This method processes the accumulated predictions and targets to generate the confusion matrix,
             optionally plots it, and updates the metrics object with speed information.
         """
-        self.confusion_matrix.process_cls_preds(self.pred, self.targets)
-        if self.args.plots:
-            for normalize in True, False:
-                self.confusion_matrix.plot(save_dir=self.save_dir, normalize=normalize, on_plot=self.on_plot)
-        self.metrics.speed = self.speed
-        self.metrics.save_dir = self.save_dir
-        self.metrics.confusion_matrix = self.confusion_matrix
+        if self.confusion_matrix is not None:
+            self.confusion_matrix.process_cls_preds(self.pred, self.targets)
+        super().finalize_metrics()
 
-    def postprocess(self, preds: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor]) -> torch.Tensor:
+    def postprocess(self, preds: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...]) -> torch.Tensor:
         """Extract the primary prediction from model output if it's in a list or tuple format."""
         return preds[0] if isinstance(preds, (list, tuple)) else preds
 
@@ -148,7 +136,7 @@ class ClassificationValidator(BaseValidator):
 
     def build_dataset(self, img_path: str) -> ClassificationDataset:
         """Create a ClassificationDataset instance for validation."""
-        return ClassificationDataset(root=img_path, args=self.args, augment=False, prefix=self.args.split)
+        return ClassificationDataset(img_path, self.args, prefix=self.args.split, names=self.names, data=self.data)
 
     def get_dataloader(self, dataset_path: Path | str, batch_size: int) -> torch.utils.data.DataLoader:
         """Build and return a data loader for classification validation.
@@ -161,12 +149,15 @@ class ClassificationValidator(BaseValidator):
             (torch.utils.data.DataLoader): DataLoader object for the classification validation dataset.
         """
         dataset = self.build_dataset(dataset_path)
-        return build_dataloader(dataset, batch_size, self.args.workers, rank=-1, device=self.device)
+        if not dataset.samples:
+            raise FileNotFoundError(f"No images from the model's classes found in {dataset_path}")
+        shuffle = not (self.data or {}).get("multi_label")  # mAP ranks tied scores in image order, so keep it fixed
+        return build_dataloader(dataset, batch_size, self.args.workers, shuffle, rank=-1, device=self.device)
 
     def print_results(self) -> None:
         """Print evaluation metrics for the classification model."""
         pf = "%22s" + "%11.3g" * len(self.metrics.keys)  # print format
-        LOGGER.info(pf % ("all", self.metrics.top1, self.metrics.top5))
+        LOGGER.info(pf % ("all", *(self.metrics.results_dict[k] for k in self.metrics.keys)))
 
     def plot_val_samples(self, batch: dict[str, Any], ni: int) -> None:
         """Plot validation image samples with their ground truth labels.
@@ -181,11 +172,10 @@ class ClassificationValidator(BaseValidator):
             >>> validator.plot_val_samples(batch, 0)
         """
         batch["batch_idx"] = torch.arange(batch["img"].shape[0])  # add batch index for plotting
-        plot_images(
+        self._plot_images(
             labels=batch,
             fname=self.save_dir / f"val_batch{ni}_labels.jpg",
             names=self.names,
-            on_plot=self.on_plot,
         )
 
     def plot_predictions(self, batch: dict[str, Any], preds: torch.Tensor, ni: int) -> None:
@@ -202,15 +192,10 @@ class ClassificationValidator(BaseValidator):
             >>> preds = torch.rand(16, 10)  # 16 images, 10 classes
             >>> validator.plot_predictions(batch, preds, 0)
         """
-        batched_preds = {
-            "img": batch["img"],
-            "batch_idx": torch.arange(batch["img"].shape[0]),
-            "cls": torch.argmax(preds, dim=1),
-            "conf": torch.amax(preds, dim=1),
-        }
-        plot_images(
-            batched_preds,
+        c = preds.argmax(1)
+        i, c = (preds > 0.5).nonzero().T if self.metrics.multi_label else (torch.arange(len(c), device=c.device), c)
+        self._plot_images(
+            labels={"img": batch["img"], "batch_idx": i, "cls": c, "conf": preds[i, c]},
             fname=self.save_dir / f"val_batch{ni}_pred.jpg",
             names=self.names,
-            on_plot=self.on_plot,
         )  # pred

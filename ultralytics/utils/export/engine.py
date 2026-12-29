@@ -5,13 +5,30 @@ from __future__ import annotations
 import json
 import re
 import types
+from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 
 import torch
 
 from ultralytics.utils import IS_JETSON, LOGGER, TORCH_VERSION, ThreadingLocked, is_dgx, is_jetson
-from ultralytics.utils.checks import check_requirements, check_tensorrt, check_version
+from ultralytics.utils.checks import (
+    ONNXRUNTIME_BUILDS,
+    ONNXRUNTIME_CUDA,
+    check_requirements,
+    check_tensorrt,
+    check_version,
+)
+from ultralytics.utils.export.onnx import onnx_to_fp16
 from ultralytics.utils.torch_utils import TORCH_2_4
+
+
+@lru_cache
+def get_tensorrt_logger():
+    """Return the shared TensorRT logger, kept alive for every builder and inference runtime."""
+    import tensorrt as trt
+
+    return trt.Logger(trt.Logger.INFO)
 
 
 class _NormalizeCoords(torch.nn.Module):
@@ -48,8 +65,20 @@ class _NormalizeCoords(torch.nn.Module):
         return (det, *y[1:]) if isinstance(y, (tuple, list)) else det
 
 
+# NMSModel's own ops in nms=True exports (root ONNX scope, the wrapped model is under /model): its class-offset boxes
+# lose their geometry below FP32 and same-class duplicates survive embedded NMS
+NMS_SCOPE = re.compile(r"^/[^/]+$")
+
+
 def best_onnx_opset(onnx: types.ModuleType) -> int:
-    """Return max ONNX opset for this torch version with ONNX fallback."""
+    """Return max ONNX opset for this torch version with ONNX fallback.
+
+    Args:
+        onnx (types.ModuleType): The imported `onnx` module, used to cap the opset at the installed ONNX version.
+
+    Returns:
+        (int): The ONNX opset version to export with.
+    """
     version = ".".join(TORCH_VERSION.split(".")[:2])
     opset = {
         "1.8": 12,
@@ -100,7 +129,7 @@ def torch2onnx(
     torch.onnx.export(
         model,
         im,
-        output_file,
+        str(output_file),
         opset_version=opset,
         input_names=input_names,
         output_names=output_names,
@@ -110,89 +139,34 @@ def torch2onnx(
     return str(output_file)
 
 
-def modelopt_quantize_onnx(
-    onnx_file: str,
-    quantize: int | str | None = None,
-    dataset=None,
-    shape: tuple[int, int, int, int] = (1, 3, 640, 640),
-    dynamic: bool = False,
-    prefix: str = "",
-) -> str:
-    """Bake reduced precision into an ONNX model for TensorRT 11 strongly-typed builds using NVIDIA ModelOpt.
+def head_output_pattern(graph) -> re.Pattern:
+    """Return a pattern for the head's output layers in an ONNX graph: its bare convolutions and DFL."""
+    # search, not match: nms=True exports prefix every name with "/model"; torch<1.13 graphs have none
+    head = max((int(m[1]) for n in graph.node if (m := re.search(r"/model\.(\d+)/", n.name))), default=-1)
+    return re.compile(rf".*/model\.{head}/((?!.*/conv/).*/Conv(Transpose)?$|dfl/)")
 
-    TensorRT 11 is strongly-typed only: it removed the FP16/INT8 builder flags and the ``IInt8Calibrator`` interface, so
-    reduced precision must be expressed in the ONNX graph itself before building. FP16 is applied via ModelOpt AutoCast
-    mixed-precision conversion and INT8 via explicit Q/DQ quantization with calibration.
 
-    Args:
-        onnx_file (str): Path to the FP32 ONNX file to convert.
-        quantize (int | str | None): Precision scheme, 8 for INT8 Q/DQ nodes or 16 for FP16 precision.
-        dataset (ultralytics.data.build.InfiniteDataLoader | None): Dataloader providing INT8 calibration images.
-            Required when ``quantize=8``.
-        shape (tuple[int, int, int, int]): Input shape (batch, channels, height, width) used for dynamic calibration.
-        dynamic (bool): Whether the ONNX model uses dynamic input shapes.
-        prefix (str): Prefix for log messages.
+def check_tensorrt_11() -> bool:
+    """Install TensorRT if it is missing or unsupported, and return whether its version is 11 or newer.
 
-    Returns:
-        (str): Path to the precision-converted ONNX file.
+    The version comes from the package metadata, because importing TensorRT before the ONNX export can crash it
+    https://github.com/ultralytics/ultralytics/issues/7016
     """
-    if quantize == 8 and dataset is None:
-        raise ValueError("INT8 ModelOpt quantization requires a calibration dataset.")
-
-    # Require modelopt >= 0.44: older releases import onnx.mapping which was removed in onnx >= 1.18 and crash
-    check_requirements("nvidia-modelopt[onnx]>=0.44")
-    import onnx
-
-    input_name = onnx.load(onnx_file, load_external_data=False).graph.input[0].name
-    if quantize == 8:
-        from modelopt.onnx.quantization import quantize as modelopt_quantize
-
-        out_file = str(Path(onnx_file).with_suffix(".int8.onnx"))
-        # Collect up to ~500 calibration images (TensorRT recommendation); ModelOpt holds them in memory at once,
-        # so cap the count to bound memory instead of materializing the entire (possibly thousands-image) dataset.
-        images, n = [], 0
-        for batch in dataset:
-            images.append(batch["img"])
-            n += images[-1].shape[0]
-            if n >= 512:
-                break
-        calib = torch.cat(images).to(torch.float32) / 255.0
-        LOGGER.info(f"{prefix} quantizing ONNX to INT8 with ModelOpt using {calib.shape[0]} calibration images...")
-        kwargs = {"calibration_shapes": f"{input_name}:{'x'.join(str(d) for d in shape)}"} if dynamic else {}
-        modelopt_quantize(
-            onnx_file,
-            quantize_mode="int8",
-            calibration_data={input_name: calib.cpu().numpy()},
-            calibration_method="max",
-            # Calibrate on CPU. ModelOpt's CUDA EP session can hit an uncatchable cuDNN-ABI segfault (its pinned
-            # onnxruntime-gpu's cuDNN vs the installed torch's) and the TensorRT EP aborts on RTX cards (NvTensorRTRTX);
-            # scales are EP-independent, so the INT8 engine is equivalent and only this one-time step is slower.
-            calibration_eps=["cpu"],
-            output_path=out_file,
-            **kwargs,
-        )
-        return out_file
-
-    from modelopt.onnx import autocast
-
-    out_file = str(Path(onnx_file).with_suffix(".fp16.onnx"))
-    LOGGER.info(f"{prefix} converting ONNX to FP16 mixed precision with ModelOpt AutoCast...")
-    onnx.save(
-        autocast.convert_to_mixed_precision(
-            onnx_file,
-            low_precision_type="fp16",
-            keep_io_types=True,
-            calibration_data={input_name: torch.randn(*shape).cpu().numpy()},
-        ),
-        out_file,
-    )
-    return out_file
+    # Force re-install TensorRT on CUDA 13 ARM devices to >=10.15 for RT-DETR exports
+    # https://github.com/ultralytics/ultralytics/issues/22873
+    if is_jetson(jetpack=7) or is_dgx():
+        check_tensorrt("10.15")
+    elif not find_spec("tensorrt"):
+        check_tensorrt()
+    # NVIDIA containers still list their own `tensorrt` after check_tensorrt installs another version over it
+    names = "tensorrt-cu13", "tensorrt-cu12", "tensorrt"
+    return next((check_version(name, ">=11") for name in names if check_version(name, "")), False)
 
 
 def onnx2engine(
     onnx_file: str,
     output_file: Path | str | None = None,
-    workspace: int | None = None,
+    workspace: float | None = None,
     quantize: int | str | None = None,
     dynamic: bool = False,
     shape: tuple[int, int, int, int] = (1, 3, 640, 640),
@@ -201,63 +175,73 @@ def onnx2engine(
     metadata: dict | None = None,
     verbose: bool = False,
     prefix: str = "",
+    profiles: dict[str, tuple] | None = None,
+    optimize: bool = False,
 ) -> str:
     """Export a YOLO model to TensorRT engine format.
 
     Args:
         onnx_file (str): Path to the ONNX file to be converted.
         output_file (Path | str | None): Path to save the generated TensorRT engine file.
-        workspace (int | None): Workspace size in GB for TensorRT.
+        workspace (float | None): Workspace size in GiB for TensorRT, or None for TensorRT auto-allocation.
         quantize (int | str | None): Precision scheme, 16 for FP16 or 8 for INT8.
         dynamic (bool, optional): Enable dynamic input shapes.
         shape (tuple[int, int, int, int], optional): Input shape (batch, channels, height, width).
         dla (int | None): DLA core to use (Jetson devices only).
         dataset (ultralytics.data.build.InfiniteDataLoader, optional): Dataset for INT8 calibration, unused when the
             ONNX graph already carries Q/DQ ranges.
-        metadata (dict | None): Metadata to include in the engine file.
+        metadata (dict | None): Metadata to include in the engine file; its `stride` sizes the dynamic minimum shape.
         verbose (bool, optional): Enable verbose logging.
         prefix (str, optional): Prefix for log messages.
+        profiles (dict[str, tuple] | None): Optional per-input TensorRT optimization profiles mapping input name to
+            ``(min_shape, opt_shape, max_shape)``.
+        optimize (bool, optional): Build at the highest builder optimization level (5) instead of the TensorRT default
+            (3), which searches more tactics for a faster engine at the cost of a longer build.
 
     Returns:
         (str): Path to the exported engine file.
 
     Raises:
-        ValueError: If DLA is enabled on non-Jetson devices or required precision is not set.
-        RuntimeError: If the ONNX file cannot be parsed.
+        ValueError: If INT8 calibration lacks a dataset, or DLA is requested on a non-Jetson device, on TensorRT 11, or
+            without FP16/INT8 precision.
+        RuntimeError: If the ONNX file cannot be parsed or the engine build fails.
 
     Notes:
         TensorRT version compatibility is handled for workspace size and engine building. On TensorRT 7-10, INT8
-        calibration uses an ``IInt8Calibrator`` over ``dataset`` and writes a calibration cache, while FP16/INT8 are
-        enabled with builder flags. On TensorRT 11 these were removed in favor of strongly-typed networks, so reduced
-        precision is baked into the ONNX with NVIDIA ModelOpt before building (FP16 AutoCast, INT8 explicit Q/DQ) by
-        `modelopt_quantize_onnx`. The TensorRT 7-10 path keeps the Sigmoid layers at higher precision to preserve
-        confidence-score calibration (see #24668). Metadata is serialized and written to the engine file if provided.
+        calibration uses an ``IInt8Calibrator`` over ``dataset``, while FP16/INT8 are enabled with builder flags. On
+        TensorRT 11 these were removed in favor of strongly-typed networks, so INT8 needs an ONNX graph with Q/DQ nodes,
+        and all other operators are converted to FP16 by `onnx_to_fp16`. The TensorRT 7-10 path keeps the head Sigmoid
+        layers in FP32 to preserve confidence-score calibration (see #24668) and the head's output layers in FP16 for
+        accuracy. Metadata is serialized and written to the engine file if provided.
     """
     import onnx
 
-    # Force re-install TensorRT on CUDA 13 ARM devices to 10.15.x versions for RT-DETR exports
-    # https://github.com/ultralytics/ultralytics/issues/22873
-    if is_jetson(jetpack=7) or is_dgx():
-        check_tensorrt("10.15")
+    check_tensorrt_11()
+    import tensorrt as trt
 
-    try:
-        import tensorrt as trt
-    except ImportError:
-        check_tensorrt()
-        import tensorrt as trt
-    check_version(trt.__version__, ">=7.0.0", hard=True)
-    check_version(trt.__version__, "!=10.2.0", msg="https://github.com/ultralytics/ultralytics/pull/24367")
+    check_version(trt.__version__, ">=7.0.0", name="tensorrt", hard=True)
+    check_version(
+        trt.__version__,
+        "!=10.2.0",
+        name="tensorrt",
+        verbose=True,
+        msg="https://github.com/ultralytics/ultralytics/pull/24367",
+    )
 
     LOGGER.info(f"\n{prefix} starting export with TensorRT {trt.__version__}...")
     output_file = output_file or Path(onnx_file).with_suffix(".engine")
 
-    logger = trt.Logger(trt.Logger.INFO)
-    if verbose:
-        logger.min_severity = trt.Logger.Severity.VERBOSE
+    logger = get_tensorrt_logger()
+    logger.min_severity = trt.Logger.VERBOSE if verbose else trt.Logger.INFO
 
     # Engine builder
     builder = trt.Builder(logger)
     config = builder.create_builder_config()
+    if optimize:
+        if hasattr(config, "builder_optimization_level"):  # TensorRT >= 8.6
+            config.builder_optimization_level = 5  # longer build, faster engine; TensorRT defaults to 3
+        else:
+            LOGGER.warning(f"{prefix} optimize=True requires TensorRT>=8.6 (got {trt.__version__}), ignoring.")
     workspace_bytes = int((workspace or 0) * (1 << 30))
     trt_major = int(trt.__version__.split(".", 1)[0])
     is_trt10 = trt_major >= 10
@@ -274,8 +258,13 @@ def onnx2engine(
     # platform_has_fast_fp16/int8 were removed from the Builder in TensorRT 10; default to True when absent
     use_fp16 = getattr(builder, "platform_has_fast_fp16", True) and quantize == 16
     use_int8 = getattr(builder, "platform_has_fast_int8", True) and quantize == 8
-    qdq = any(n.op_type == "QuantizeLinear" for n in onnx.load(onnx_file, load_external_data=False).graph.node)
+    onnx_graph = onnx.load(onnx_file, load_external_data=False).graph
+    qdq = any(n.op_type == "QuantizeLinear" for n in onnx_graph.node)
+    fp16_onnx = any(i.type.tensor_type.elem_type == 10 for i in onnx_graph.input)  # TensorProto.FLOAT16
     calibrate = use_int8 and not qdq  # explicit quantization carries its ranges in the graph
+    nms = (metadata or {}).get("args", {}).get("nms")  # NMSModel-wrapped export, the only owner of NMS_SCOPE
+    if calibrate and is_trt11:
+        raise ValueError("TensorRT 11 INT8 needs an ONNX model with Q/DQ nodes, as written by the YOLO exporter.")
     if calibrate and dataset is None:
         raise ValueError("INT8 TensorRT export requires a calibration dataset.")
 
@@ -283,10 +272,10 @@ def onnx2engine(
     if dla is not None:
         if not IS_JETSON:
             raise ValueError("DLA is only available on NVIDIA Jetson devices")
-        if check_version(trt.__version__, ">=11.0.0,<11.1.0"):
-            # DLA is unsupported in TensorRT 11.0 and is planned to return in a later release
+        if is_trt11:
+            # DLA is unsupported in TensorRT 11 (through at least 11.4) and is planned to return in a later release
             # https://docs.nvidia.com/deeplearning/tensorrt/latest/api/migration/tensorrt-10x-to-11x-jetson.html
-            raise ValueError("DLA is not supported in TensorRT 11.0; export with TensorRT 10.x to use DLA.")
+            raise ValueError("DLA is not supported in TensorRT 11; export with TensorRT 10.x to use DLA.")
         LOGGER.info(f"{prefix} enabling DLA on core {dla}...")
         if not use_fp16 and not use_int8:
             raise ValueError(
@@ -296,10 +285,16 @@ def onnx2engine(
         config.DLA_core = int(dla)
         config.set_flag(trt.BuilderFlag.GPU_FALLBACK)
 
-    # TensorRT 11 is strongly-typed and removed the FP16/INT8 builder flags and INT8 calibrator, so reduced
-    # precision must be baked into the ONNX graph with NVIDIA ModelOpt before parsing (FP16 AutoCast, INT8 Q/DQ)
-    if is_trt11 and (use_fp16 or calibrate):
-        onnx_file = modelopt_quantize_onnx(onnx_file, quantize, dataset, shape, dynamic, prefix)
+    # TensorRT 11 is strongly-typed and removed the FP16/INT8 builder flags and INT8 calibrator, so the ONNX graph must
+    # carry the precision: Q/DQ nodes for INT8, and FP16 for everything else
+    if is_trt11 and (use_int8 or (use_fp16 and not fp16_onnx)):
+        LOGGER.info(f"{prefix} converting ONNX to FP16...")
+        check_requirements([(ONNXRUNTIME_CUDA, *ONNXRUNTIME_BUILDS)])
+        # TensorRT runs every operator in FP16, except these three that ONNX defines with FP32 inputs
+        fp32 = ["NonMaxSuppression", "Range", "Upsample"]
+        model = onnx_to_fp16(onnx.load(onnx_file), nms=nms, op_block_list=fp32)
+        onnx_file = str(Path(onnx_file).with_suffix(".fp16.onnx"))
+        onnx.save(model, onnx_file)
 
     # Read ONNX file
     parser = trt.OnnxParser(network, logger)
@@ -314,14 +309,23 @@ def onnx2engine(
     for out in outputs:
         LOGGER.info(f'{prefix} output "{out.name}" with shape{out.shape} {out.dtype}')
 
-    if dynamic:
+    hint = ""
+    if profiles:
         profile = builder.create_optimization_profile()
-        min_shape = (1, shape[1], 32, 32)  # minimum input shape
-        max_shape = (*shape[:2], *(int(max(2, workspace or 2) * d) for d in shape[2:]))  # max input shape
+        for name, (mn, opt, mx) in profiles.items():
+            profile.set_shape(name, min=mn, opt=opt, max=mx)
+        config.add_optimization_profile(profile)
+    elif dynamic:
+        profile = builder.create_optimization_profile()
+        old_qdq_gpu = (qdq or (is_trt11 and use_int8)) and torch.cuda.get_device_capability() <= (7, 5)  # e.g. T4
+        min_side = max(64, 2 * (metadata or {}).get("stride", 32)) if old_qdq_gpu else 32  # lacks 1x1 INT8 Q/DQ
+        min_shape = (1, shape[1], *(min(min_side, d) for d in shape[2:]))  # minimum input shape, capped at imgsz
+        max_shape = (*shape[:2], *(2 * d for d in shape[2:]))  # max input shape, 2x imgsz
         for inp in inputs:
             inp_min = tuple(d if d != -1 else lo for d, lo in zip(inp.shape, min_shape))
             inp_max = tuple(d if d != -1 else hi for d, hi in zip(inp.shape, max_shape))
             profile.set_shape(inp.name, min=inp_min, opt=shape, max=inp_max)
+            hint = f" or lower batch or imgsz: dynamic=True builds for inputs up to {inp_max}"
         config.add_optimization_profile(profile)
         if calibrate and not is_trt10:  # deprecated in TensorRT 10, causes internal errors
             config.set_calibration_profile(profile)
@@ -332,39 +336,31 @@ def onnx2engine(
     if use_int8 and not is_trt11:
         config.set_flag(trt.BuilderFlag.INT8)
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
-    elif use_fp16 and not is_trt11:
-        config.set_flag(trt.BuilderFlag.FP16)
-
     # Explicit Q/DQ graphs need neither calibration nor per-layer Sigmoid constraints.
-    if calibrate and not is_trt11:
+    if calibrate:
 
         class EngineCalibrator(trt.IInt8Calibrator):
             """Custom INT8 calibrator for TensorRT engine optimization.
 
             This calibrator provides the necessary interface for TensorRT to perform INT8 quantization calibration using
-            a dataset. It handles batch generation, caching, and calibration algorithm selection.
+            a dataset. It handles batch generation and calibration algorithm selection.
 
             Attributes:
                 dataset: Dataset for calibration.
                 data_iter: Iterator over the calibration dataset.
                 algo (trt.CalibrationAlgoType): Calibration algorithm type.
                 batch (int): Batch size for calibration.
-                cache (Path): Path to save the calibration cache.
 
             Methods:
                 get_algorithm: Get the calibration algorithm to use.
                 get_batch_size: Get the batch size to use for calibration.
                 get_batch: Get the next batch to use for calibration.
-                read_calibration_cache: Use existing cache instead of calibrating again.
-                write_calibration_cache: Write calibration cache to disk.
+                read_calibration_cache: Return no cache so every export calibrates the current model and data.
+                write_calibration_cache: Discard the calibration cache.
             """
 
-            def __init__(
-                self,
-                dataset,  # ultralytics.data.build.InfiniteDataLoader
-                cache: str = "",
-            ) -> None:
-                """Initialize the INT8 calibrator with dataset and cache path."""
+            def __init__(self, dataset) -> None:  # ultralytics.data.build.InfiniteDataLoader
+                """Initialize the INT8 calibrator with a dataset."""
                 trt.IInt8Calibrator.__init__(self)
                 self.dataset = dataset
                 self.data_iter = iter(dataset)
@@ -374,7 +370,6 @@ def onnx2engine(
                     else trt.CalibrationAlgoType.MINMAX_CALIBRATION
                 )
                 self.batch = dataset.batch_size
-                self.cache = Path(cache)
 
             def get_algorithm(self) -> trt.CalibrationAlgoType:
                 """Get the calibration algorithm to use."""
@@ -387,48 +382,56 @@ def onnx2engine(
             def get_batch(self, names) -> list[int] | None:
                 """Get the next batch to use for calibration, as a list of device memory pointers."""
                 try:
-                    im0s = next(self.data_iter)["img"] / 255.0
-                    im0s = im0s.to("cuda") if im0s.device.type == "cpu" else im0s
-                    return [int(im0s.data_ptr())]
+                    # Keep the active calibration batch on self so CUDA memory stays alive while TensorRT reads it
+                    self.im = next(self.data_iter)["img"].to("cuda").float() / 255.0
+                    return [int(self.im.data_ptr())]
                 except StopIteration:
+                    self.im = None
                     # Return None to signal to TensorRT there is no calibration data remaining
                     return None
 
-            def read_calibration_cache(self) -> bytes | None:
-                """Use existing cache instead of calibrating again, otherwise, implicitly return None."""
-                if self.cache.exists() and self.cache.suffix == ".cache":
-                    return self.cache.read_bytes()
+            def read_calibration_cache(self) -> None:
+                """Return no cache so every export calibrates the current model and data."""
 
             def write_calibration_cache(self, cache: bytes) -> None:
-                """Write calibration cache to disk."""
-                _ = self.cache.write_bytes(cache)
+                """Discard the calibration cache, which would be stale for any other model or data."""
 
         # Load dataset w/ builder (for batching) and calibrate
-        config.int8_calibrator = EngineCalibrator(
-            dataset=dataset,
-            cache=str(Path(onnx_file).with_suffix(".cache")),
-        )
+        config.int8_calibrator = EngineCalibrator(dataset)
 
-        # Implicit quantization cannot exclude op types like ModelOpt on TRT 11, so keep the head Sigmoid (an
-        # ACTIVATION layer named after its ONNX node) in FP32 via per-layer precision constraints to preserve
-        # confidence-score calibration, mirroring the OpenVINO IgnoredScope
-        # https://github.com/ultralytics/ultralytics/issues/24668. Scope this to the head: every SiLU activation is
-        # also a Sigmoid, and constraining all of them costs INT8 speed across backbone and neck.
+    if (use_fp16 or use_int8 or qdq) and not is_trt11:  # unquantized layers take the fastest precision allowed
+        config.set_flag(trt.BuilderFlag.FP16)
+        # Implicit quantization cannot exclude op types, so keep the head Sigmoid (an ACTIVATION layer named after its
+        # ONNX node) in FP32 via per-layer precision constraints to preserve confidence-score calibration, mirroring the
+        # OpenVINO IgnoredScope
+        # https://github.com/ultralytics/ultralytics/issues/24668, and the head's output layers and DFL in FP16 as
+        # `prepare_qat` does. Scope this to the head: every SiLU activation is also a Sigmoid, and
+        # constraining all of them costs INT8 speed across backbone and neck.
         names = [network.get_layer(i).name for i in range(network.num_layers)]
-        indices = [int(m.group(1)) for n in names if (m := re.match(r"/model\.(\d+)/", n))]
+        # search, not match: nms=True exports wrap the model in NMSModel, prefixing every name with "/model"
+        indices = [int(m.group(1)) for n in names if (m := re.search(r"/model\.(\d+)/", n))]
         head = f"/model.{max(indices)}/" if indices else "/"
         count = 0
         for i in range(network.num_layers):
             layer = network.get_layer(i)
-            if (
-                layer.type == trt.LayerType.ACTIVATION
-                and "sigmoid" in layer.name.lower()
-                and layer.name.startswith(head)
+            float_out = [j for j in range(layer.num_outputs) if layer.get_output(j).dtype == trt.float32]
+            # FP32 as on TRT 11, with the NMS layer itself (LayerType.NMS since TRT 8.5, a plugin before)
+            if nms and NMS_SCOPE.match(layer.name) and (float_out or str(layer.type).endswith(("NMS", "PLUGIN_V2"))):
+                dtype = trt.float32
+            elif not calibrate or head not in layer.name:
+                continue
+            elif layer.type == trt.LayerType.ACTIVATION and "sigmoid" in layer.name.lower():
+                dtype = trt.float32
+            elif layer.name.endswith(("/Conv", "/ConvTranspose")) and (
+                "/conv/" not in layer.name or "/dfl/" in layer.name
             ):
-                layer.precision = trt.float32
-                for j in range(layer.num_outputs):
-                    layer.set_output_type(j, trt.float32)
-                count += 1
+                dtype = trt.float16
+            else:
+                continue
+            layer.precision = dtype
+            for j in float_out:
+                layer.set_output_type(j, dtype)
+            count += 1
         if count:
             flag = (
                 trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS
@@ -436,7 +439,7 @@ def onnx2engine(
                 else trt.BuilderFlag.STRICT_TYPES
             )
             config.set_flag(flag)  # OBEY_PRECISION_CONSTRAINTS replaced STRICT_TYPES in TensorRT 8.2
-            LOGGER.info(f"{prefix} keeping {count} head Sigmoid layers in FP32 for INT8 accuracy")
+            LOGGER.info(f"{prefix} keeping {count} layers at their accuracy precision")
 
     # Write file
     if hasattr(builder, "build_serialized_network"):
@@ -445,7 +448,7 @@ def onnx2engine(
         engine = builder.build_engine(network, config)
         engine = None if engine is None else engine.serialize()
     if engine is None:
-        raise RuntimeError("TensorRT engine build failed, check logs for errors")
+        raise RuntimeError(f"TensorRT engine build failed, check logs for errors{hint}")
     with open(output_file, "wb") as t:
         if metadata is not None:
             meta = json.dumps(metadata)

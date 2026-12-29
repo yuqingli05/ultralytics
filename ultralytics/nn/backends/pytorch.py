@@ -8,8 +8,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from ultralytics.utils import IS_JETSON, LOGGER, is_jetson
-from ultralytics.utils.torch_utils import unwrap_model
+from ultralytics.utils import IS_JETSON, LOGGER, SAFE_LOAD, TORCH_VERSION, is_jetson
+from ultralytics.utils.torch_utils import TORCH_1_10, TORCH_2_1, TORCH_2_9, unwrap_model
 
 from .base import BaseBackend
 
@@ -45,11 +45,11 @@ class PyTorchBackend(BaseBackend):
         self.end2end_override = end2end
         super().__init__(weight, device, fp16)
 
-    def load_model(self, weight: str | torch.nn.Module) -> None:
+    def load_model(self, weight: str | Path | nn.Module) -> None:
         """Load a PyTorch model from a checkpoint file or nn.Module instance.
 
         Args:
-            weight (str | torch.nn.Module): Path to the .pt checkpoint or a pre-loaded module.
+            weight (str | Path | nn.Module): Path to the .pt checkpoint or a pre-loaded module.
         """
         from ultralytics.nn.tasks import BaseModel, load_checkpoint
 
@@ -67,6 +67,7 @@ class PyTorchBackend(BaseBackend):
             self.kpt_shape = model.kpt_shape
         self.stride = max(int(model.stride.max()), 32) if hasattr(model, "stride") else 32
         self.names = model.module.names if hasattr(model, "module") else getattr(model, "names", {})
+        self.colors = getattr(model, "colors", None)
         self.channels = model.yaml.get("channels", 3) if hasattr(model, "yaml") else 3
         model.half() if self.fp16 else model.float()
 
@@ -78,14 +79,15 @@ class PyTorchBackend(BaseBackend):
         self.base_model = isinstance(unwrap_model(model), BaseModel)
 
     def forward(
-        self, im: torch.Tensor, augment: bool = False, embed: list | None = None, **kwargs: Any
+        self, im: torch.Tensor, augment: bool = False, embed: list | int | None = None, **kwargs: Any
     ) -> torch.Tensor | list[torch.Tensor]:
         """Run native PyTorch inference with support for augmentation and embeddings.
 
         Args:
             im (torch.Tensor): Input image tensor in BCHW format, normalized to [0, 1].
             augment (bool): Whether to apply test-time augmentation.
-            embed (list | None): List of layer indices to extract embeddings from, or None.
+            embed (list | int | None): Layer indices to extract embeddings from, or an int n to also keep the first n
+                Detect feature maps.
             **kwargs (Any): Additional keyword arguments passed to the model forward method.
 
         Returns:
@@ -97,37 +99,47 @@ class PyTorchBackend(BaseBackend):
 
 
 class TorchScriptBackend(BaseBackend):
-    """PyTorch TorchScript inference backend for serialized model execution.
+    """PyTorch TorchScript and ExportedProgram inference backend for serialized model execution.
 
     Loads and runs inference with TorchScript models (.torchscript files) created via torch.jit.trace or
-    torch.jit.script. Supports FP16 precision and embedded metadata extraction.
+    torch.jit.script, and ExportedProgram models (.pt2 files) created via torch.export. Supports FP16 precision and
+    embedded metadata extraction.
     """
 
-    def __init__(self, weight: str | Path, device: torch.device, fp16: bool = False):
-        """Initialize the TorchScript backend.
+    def load_model(self, weight: str | Path) -> None:
+        """Load a TorchScript or ExportedProgram model with optional embedded metadata.
 
         Args:
-            weight (str | Path): Path to the .torchscript model file.
-            device (torch.device): Device to run inference on (e.g., 'cpu', 'cuda:0').
-            fp16 (bool): Whether to use FP16 half-precision inference.
-        """
-        super().__init__(weight, device, fp16)
-
-    def load_model(self, weight: str) -> None:
-        """Load a TorchScript model from a .torchscript file with optional embedded metadata.
-
-        Args:
-            weight (str): Path to the .torchscript model file.
+            weight (str | Path): Path to the .torchscript or .pt2 model file.
         """
         import torchvision  # noqa - required for TorchScript model deserialization
 
-        LOGGER.info(f"Loading {weight} for TorchScript inference...")
-        self.model = torch.jit.load(weight, map_location=self.device)
-        self.model.half() if self.fp16 else self.model.float()
+        pt2 = str(weight).lower().endswith(".pt2")
+        LOGGER.info(f"Loading {weight} for {'ExportedProgram' if pt2 else 'TorchScript'} inference...")
+        # NNC builds no shape expression for a traced constant, so a repeat forward raises "RuntimeError:
+        # _Map_base::at" or segfaults. Never restored: this setter is global, so restoring it races concurrent
+        # forwards, and the optimization it disables is the broken one on these versions.
+        if TORCH_1_10 and not TORCH_2_1:
+            torch._C._jit_set_texpr_fuser_enabled(False)
+        if pt2:
+            assert TORCH_2_9, f"ExportedProgram inference requires torch>=2.9.0 but torch=={TORCH_VERSION} is installed"
+            if SAFE_LOAD:  # torch.export.load unpickles tensors and evaluates shape expressions
+                raise RuntimeError(f"'{weight}' can run code when loaded, which ULTRALYTICS_SAFE_LOAD does not allow.")
+            from torch.export.passes import move_to_device_pass
+
+            # Module.to() would leave traced constants on the export device. Input shapes stay validated without the
+            # guards, which also reject batch 1 and 32-pixel sides in dynamic models.
+            self.model = move_to_device_pass(torch.export.load(weight), self.device).module(check_guards=False)
+            inputs = (n.meta["val"] for n in self.model.graph.nodes if n.op == "placeholder")
+            self.fp16 = getattr(next(inputs), "dtype", None) == torch.float16  # set by the export
+        else:
+            # torch>=2.16 removes the public torch.jit.load alias (pytorch/pytorch#203621); every torch defines it here
+            self.model = torch.jit._serialization.load(weight, map_location=self.device)
+            self.model.half() if self.fp16 else self.model.float()
         self.apply_metadata(self.read_metadata(weight))
 
     def forward(self, im: torch.Tensor) -> torch.Tensor | list[torch.Tensor]:
-        """Run TorchScript inference.
+        """Run TorchScript or ExportedProgram inference.
 
         Args:
             im (torch.Tensor): Input image tensor in BCHW format, normalized to [0, 1].

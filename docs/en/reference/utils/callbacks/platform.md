@@ -12,19 +12,19 @@ keywords: platform callbacks, training callbacks, console logging, YOLO11 traini
 
 <br>
 
+## ::: ultralytics.utils.callbacks.platform._platform_client
+
+<br><br><hr><br>
+
 ## ::: ultralytics.utils.callbacks.platform.slugify
 
 <br><br><hr><br>
 
-## ::: ultralytics.utils.callbacks.platform._interp_plot
+## ::: ultralytics.utils.callbacks.platform._compact_plot
 
 <br><br><hr><br>
 
 ## ::: ultralytics.utils.callbacks.platform._validation_payload
-
-<br><br><hr><br>
-
-## ::: ultralytics.utils.callbacks.platform._sanitize_json_value
 
 <br><br><hr><br>
 
@@ -36,7 +36,7 @@ keywords: platform callbacks, training callbacks, console logging, YOLO11 traini
 
 <br><br><hr><br>
 
-## ::: ultralytics.utils.callbacks.platform._upload_model
+## ::: ultralytics.utils.callbacks.platform._upload_file
 
 <br><br><hr><br>
 
@@ -45,6 +45,14 @@ keywords: platform callbacks, training callbacks, console logging, YOLO11 traini
 <br><br><hr><br>
 
 ## ::: ultralytics.utils.callbacks.platform._get_project_name
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.callbacks.platform._get_training_gpus
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.callbacks.platform._get_system_metrics
 
 <br><br><hr><br>
 

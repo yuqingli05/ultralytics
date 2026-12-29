@@ -16,10 +16,6 @@ keywords: Ultralytics, YOLO, Comet, callbacks, logging, machine learning, monito
 
 <br><br><hr><br>
 
-## ::: ultralytics.utils.callbacks.comet._get_comet_model_name
-
-<br><br><hr><br>
-
 ## ::: ultralytics.utils.callbacks.comet._get_eval_batch_logging_interval
 
 <br><br><hr><br>
@@ -96,15 +92,7 @@ keywords: Ultralytics, YOLO, Comet, callbacks, logging, machine learning, monito
 
 <br><br><hr><br>
 
-## ::: ultralytics.utils.callbacks.comet._log_asset
-
-<br><br><hr><br>
-
-## ::: ultralytics.utils.callbacks.comet._log_table
-
-<br><br><hr><br>
-
-## ::: ultralytics.utils.callbacks.comet.on_pretrain_routine_start
+## ::: ultralytics.utils.callbacks.comet.on_pretrain_routine_end
 
 <br><br><hr><br>
 

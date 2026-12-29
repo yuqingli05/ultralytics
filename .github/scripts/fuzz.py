@@ -97,8 +97,8 @@ EXPORT_POOL = ["torchscript", "onnx", "openvino"]  # CPU-friendly formats instal
 # The last field overrides CLAMPS: RT-DETR's 300-query decoder needs >=160px of anchors (below that is a T2 gap).
 ALTERNATE_CORPUS = (
     ("detect", "rtdetr-l.pt", "coco8.yaml", {"val", "predict", "export"}, "imgsz=160"),
-    ("detect", "yolov8s-worldv2.pt", "coco8.yaml", {"predict", "export"}, ""),
-    ("segment", "yoloe-11s-seg-pf.pt", "coco8-seg.yaml", {"predict", "export"}, ""),
+    ("segment", "yoloe-26n-seg.pt", "coco8-seg.yaml", {"predict", "export"}, ""),
+    ("segment", "yoloe-26n-seg-pf.pt", "coco8-seg.yaml", {"predict", "export"}, ""),
 )
 
 # Controlled variations for cost-sensitive keys excluded from arbitrary mutation.
@@ -178,7 +178,7 @@ COMBO_POOL = [
     ("train", "hsv_h=1.0 hsv_s=0.0 degrees=180 perspective=0.001"),
     ("val", "save_json=True"),
     ("val", "split=train"),
-    ("val", "end2end=True max_det=5"),
+    ("val", "nms=False max_det=5"),
     ("val", "agnostic_nms=True conf=0.9 iou=0.1"),
     ("predict", "save_txt=True save_conf=True save_crop=True"),
     ("predict", "visualize=True"),
@@ -198,7 +198,7 @@ COMBO_POOL = [
     ("export", "simplify=False"),
     ("export", "opset=12"),
     ("export", "quantize=fp16"),
-    ("export", "end2end=True max_det=10"),
+    ("export", "nms=False max_det=10"),
 ]
 TASK_COMBO_POOL = [
     ("train", "depth", "dlog=0.5 dgrad=1.0 dlam=0.0"),
@@ -354,7 +354,7 @@ def make_dataset(root, mutation):
                 images / f"{i}.{extension}"
             )
             # mixed-background leaves only the odd images labelled, the batch composition all-background misses
-            (labels / f"{i}.txt").write_text("" if mutation == "mixed-background" and i % 2 == 0 else rows)
+            (labels / f"{i}.txt").write_bytes(("" if mutation == "mixed-background" and i % 2 == 0 else rows).encode())
     if mutation == "missing-val-dir":
         shutil.rmtree(root / "images" / "val")
     yaml = f"path: {root}\ntrain: images/train\nval: images/val\nnames:\n  0: item\n"
@@ -381,7 +381,7 @@ def prepare_sources(uni):
     empty_image.touch()
     corrupt_image.write_bytes(b"not an image")
     empty_dir.mkdir(exist_ok=True)
-    video = source_dir / "decelera_portrait_min.mov"
+    video = WEIGHTS_DIR / "solution_assets" / "decelera_portrait_min.mov"  # restored with the CI asset cache
     safe_download(f"{ASSETS_URL}/{video.name}", file=video)
     uni["sources"] = {
         "predict": [
@@ -412,12 +412,14 @@ def strip_defaults(pairs, defaults):
 
 def build_corpus(uni):
     """Build the known-good seed corpus: every task x mode with clamped fast knobs and explicit local source."""
+    from ultralytics.cfg import TRACK_TASKS
+
     corpus = []
     for task in uni["tasks"]:
         # Bare weight names keep issue repro commands portable; they resolve against the precached weights_dir
         model, data = uni["task2model"][task], uni["task2data"][task]
         for mode in MODES:
-            if mode == "track" and task not in {"detect", "segment", "pose", "obb"}:
+            if mode == "track" and task not in TRACK_TASKS:
                 continue
             argv = [mode, task, f"model={model}", *strip_defaults(CLAMPS[mode].split(), uni["defaults"])]
             if mode in {"train", "val"}:
@@ -586,7 +588,8 @@ def run_trial(trial, timeout=None):
     workdir = Path(tempfile.mkdtemp(prefix="fuzz-trial-"))
     argv = list(trial["argv"])
     if mode == "export":  # exports write beside the model file: copy the weight in so shared weights_dir stays clean
-        src = Path(next(a for a in argv if a.startswith("model=")).split("=", 1)[1])
+        idx = next(i for i, a in enumerate(argv) if a.startswith("model="))
+        src = Path(argv[idx].split("=", 1)[1])
         if not src.exists():  # bare weight name: resolve via the package downloader (no-op on the precached cache)
             from ultralytics.utils import WEIGHTS_DIR
             from ultralytics.utils.downloads import attempt_download_asset
@@ -594,13 +597,13 @@ def run_trial(trial, timeout=None):
             src = Path(attempt_download_asset(WEIGHTS_DIR / src.name))
         local = workdir / src.name
         shutil.copy2(src, local)
-        argv = [a if not a.startswith("model=") else f"model={local}" for a in argv]
+        argv[idx] = f"model={local}"
     else:
         argv.append(f"project={workdir / 'runs'}")
     from ultralytics.cfg import _YOLO_CLI_COMMAND  # same invocation trainer/tuner use to respawn the CLI
 
     cmd = [*_YOLO_CLI_COMMAND, *argv]
-    env = {**os.environ, "YOLO_AUTOINSTALL": "false", "PYTHONFAULTHANDLER": "1"}
+    env = {**os.environ, "YOLO_AUTOINSTALL": "false", "PYTHONFAULTHANDLER": "1", "PYTHONIOENCODING": "utf-8"}
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, (str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH")))
     )
@@ -610,7 +613,14 @@ def run_trial(trial, timeout=None):
         {"start_new_session": True} if os.name == "posix" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     )
     proc = subprocess.Popen(
-        cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **group
+        cmd,
+        cwd=workdir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        **group,
     )
     try:
         _, stderr = proc.communicate(timeout=timeout)
@@ -674,25 +684,52 @@ def classify(trial, rc, stderr):
         return "env-skip", None, None
     if any(marker in stderr for marker in NETWORK_MARKERS):
         return "flake", None, None
+    cause_exc, cause_frames = parse_traceback(stderr.rsplit("The above exception was the direct cause", 1)[0])
+    frame = frames[-1] if frames else ""
+    # Both dataset-validation layers summarise as RuntimeError, so the wrapper — not data/utils.py — is the deepest
+    # frame: get_dataset re-raises YAML errors, and get_labels reports the per-file reasons once the label cache exists
+    # (an uncached first trial raises ValueError from cache_labels instead). Val has no trainer wrapper, so YAML.load
+    # raises the syntax error directly. Excused only for trials that deliberately supplied an unsupported dataset: a
+    # supported one failing here, or a malformed one failing anywhere else, still reports.
+    dataset_error = (
+        trial.get("strategy") == "dataset"
+        and not trial.get("valid_input", True)
+        and (
+            (
+                exc == "RuntimeError"
+                and frame in {"ultralytics/engine/trainer.py:get_dataset", "ultralytics/data/dataset.py:get_labels"}
+            )
+            or (
+                exc == "ValueError"
+                and frames[-2:] == ["ultralytics/data/utils.py:check_det_dataset", "ultralytics/utils/__init__.py:load"]
+            )
+        )
+    )
     if trial.get("mutated") and (
         # Intentional unsupported-choice errors are expected; abstract "not implemented" gaps keep their signatures
         (exc == "NotImplementedError" and re.search(r"not supported|(?:doesn't|does not) support", stderr))
         or (exc == "NotImplementedError" and "not found in list of available optimizers" in stderr)
+        or (exc == "ValueError" and "momentum" in trial["mutated"] and "Invalid beta parameter" in stderr)
         or (exc == "ValueError" and "Expected `mode` to be `flip` or `mixup`" in stderr)
-        or (exc == "AssertionError" and "RTDETR export requires opset>=16" in stderr)
-        # Both dataset-validation layers summarise as RuntimeError, so the wrapper — not data/utils.py — is the
-        # deepest frame: get_dataset re-raises YAML errors, and get_labels reports the per-file reasons once the
-        # label cache exists (an uncached first trial raises ValueError from cache_labels instead). Excused only
-        # for trials that deliberately supplied an unsupported dataset: a supported one failing here, or a
-        # malformed one failing anywhere else, still reports.
+        or (
+            exc == "ValueError"
+            and "mask_ratio" in trial["mutated"]
+            and (ratio := re.search(r"ValueError: mask_ratio=(\d+) downsamples .* masks to zero size", stderr))
+            and not probe_supported("mask_ratio", ratio[1])
+        )
+        or (exc == "AssertionError" and "ONNX export requires opset>=" in stderr)
+        or (exc == "RuntimeError" and "opset" in trial["mutated"] and "Unsupported onnx_opset_version" in stderr)
+        # The trainer wraps missing requested splits in RuntimeError; classify the original validation error.
         or (
             exc == "RuntimeError"
-            and trial.get("strategy") == "dataset"
-            and not trial.get("valid_input", True)
-            and frames
-            and frames[-1] in {"ultralytics/engine/trainer.py:get_dataset", "ultralytics/data/dataset.py:get_labels"}
+            and "split" in trial["mutated"]
+            and frame == "ultralytics/engine/trainer.py:get_dataset"
+            and cause_exc in EXPECTED_TYPES
+            and cause_frames
+            and cause_frames[-1].startswith(EXPECTED_MODULES)
         )
-        or (exc in EXPECTED_TYPES and frames and frames[-1].startswith(EXPECTED_MODULES))
+        or dataset_error
+        or (exc in EXPECTED_TYPES and frame.startswith(EXPECTED_MODULES))
     ):
         return "expected", None, None  # clean validation errors are expected only for trials we actually mutated
     sig, human = make_signature(exc, frames, trial["mode"], trial["task"])
@@ -822,7 +859,7 @@ def cmd_fuzz(args):
     new_keys, duplicate_samples, saturated_samples = [], 0, 0
     log.info(f"[fuzz] history: {len(history)} commands explored in the last {HISTORY_DAYS} days")
     for base in corpus:  # canaries first: unmutated corpus must pass or the environment itself is broken
-        if time.time() > deadline or (args.max_trials and n >= args.max_trials):
+        if time.time() >= deadline or (args.max_trials and n >= args.max_trials):
             break
         explored.add(command_hash(base["argv"]))
         execute(dict(base), canary=True)
@@ -897,7 +934,8 @@ def cmd_repro(args):
     argv = [portable(a) for a in argv]
     mode = next((a for a in argv if a in MODES), "predict")
     task = next((a for a in argv if a in uni["tasks"]), "detect")
-    trial = {"mode": mode, "task": task, "argv": argv, "mutated": ["repro"]}  # replayed commands were fuzz-mutated
+    # replayed commands were fuzz-mutated, so every supplied key counts as mutated for key-gated expected rules
+    trial = {"mode": mode, "task": task, "argv": argv, "mutated": ["repro", *(a.partition("=")[0] for a in argv)]}
     outcomes = []
     for i in range(args.runs):
         rc, stderr, duration = run_trial(trial, timeout=args.debug_timeout)
@@ -1020,7 +1058,7 @@ def cmd_report(args):
         created += 1
 
     if new_t2:  # T2 validation gaps roll up into one umbrella issue; only its creation counts against the cap
-        lines = [f"- `{f['command']}` → {f['title']} `<!-- fuzz-signature: {f['signature']} -->`" for f in new_t2]
+        lines = [f"- `{f['command']}` → {f['title']} <!-- fuzz-signature: {f['signature']} -->" for f in new_t2]
         comment = f"New CLI validation gaps found by [fuzzing]({run_url}):\n\n" + "\n".join(lines)
         if umbrella and umbrella["state"] == "OPEN":
             gh(

@@ -1,26 +1,59 @@
 ---
+title: "YOLO Inference on Images, Video and Live Streams"
 comments: true
-description: Harness the power of Ultralytics YOLO26 for real-time, high-speed inference on various data sources. Learn about predict mode, key features, and practical applications.
-keywords: Ultralytics, YOLO26, model prediction, inference, predict mode, real-time inference, computer vision, machine learning, streaming, high performance
+description: Run Ultralytics YOLO26 inference on images, videos, streams, and webcams with predict mode, and learn its sources, arguments, Results objects, and plotting.
+keywords: Ultralytics, YOLO26, model prediction, inference, predict mode, real-time inference, computer vision, machine learning, streaming, Results object
 ---
 
 # Model Prediction with Ultralytics YOLO
 
-<img width="1024" src="https://cdn.ul.run/i/f874ab850f33f361d01a01e9a8c98655.avif" alt="Ultralytics YOLO ecosystem and integrations">
-
 ## Introduction
 
-In the world of [machine learning](https://www.ultralytics.com/glossary/machine-learning-ml) and [computer vision](https://www.ultralytics.com/glossary/computer-vision-cv), the process of making sense of visual data is often called inference or prediction. Ultralytics YOLO26 offers a powerful feature known as **predict mode**, tailored for high-performance, real-time inference across a wide range of data sources.
+Run a pretrained YOLO detector from the [CLI](../quickstart.md#use-ultralytics-with-cli). The command downloads the model and image, then prints where it saved the annotated image. Use the released YOLO26 weights for this example. The [YOLO27 prediction example](../models/yolo27.md#usage-examples) is a preview.
+
+```bash
+yolo predict model=yolo26n.pt source=https://ultralytics.com/images/bus.jpg
+```
+
+Replace the URL with a [video, webcam, or stream](#inference-sources). In Python, [read the results](#working-with-results) directly or set [inference arguments](#inference-arguments) such as `conf` and `imgsz`.
+
+## Read predictions in Python
+
+Use a list for a small batch. For video or a large directory, set `stream=True` and process each [Results object](#working-with-results) as it arrives. Collecting the generator into a list keeps all frames in memory again.
+
+=== "Image"
+
+    ```python
+    from ultralytics import YOLO
+
+    model = YOLO("yolo26n.pt")
+    result = model("https://ultralytics.com/images/bus.jpg")[0]
+    for cls, score in zip(result.boxes.cls, result.boxes.conf):
+        print(result.names[int(cls)], float(score))
+    ```
+
+=== "Video"
+
+    ```python
+    from ultralytics import YOLO
+
+    model = YOLO("yolo26n.pt")
+    video = "https://ultralytics.com/assets/solutions_ci_demo.mp4"
+    for frame, result in enumerate(model(video, stream=True)):
+        print(frame, len(result.boxes))
+    ```
+
+For [batch inference](https://www.ultralytics.com/blog/using-ultralytics-yolo11-to-run-batch-inferences), pass a list of images and iterate over the results in input order. For a hosted API, see [Platform endpoints](../platform/deploy/endpoints.md).
 
 <p align="center">
   <br>
-  <iframe loading="lazy" width="720" height="405" src="https://www.youtube.com/embed/YKbBXWBJloY"
+  <iframe loading="lazy" width="720" height="405" src="https://www.youtube.com/embed/bEkPBwqrIkg"
     title="YouTube video player" frameborder="0"
     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
     allowfullscreen>
   </iframe>
   <br>
-  <strong>Watch:</strong> How to Extract Results from Ultralytics YOLO26 Tasks for Custom Projects 🚀
+  <strong>Watch:</strong> Extract Bounding Boxes, Masks, Keypoints, OBB, Depth & More with Ultralytics YOLO26 in Python 🚀
 </p>
 
 ## Real-world Applications
@@ -30,98 +63,33 @@ In the world of [machine learning](https://www.ultralytics.com/glossary/machine-
 | <video src="https://cdn.ul.run/v/8d51dbecda9c18cb76881aecc63869de.mp4" autoplay loop muted playsinline aria-label="Vehicle Spare Parts Detection"></video> | <video src="https://cdn.ul.run/v/592d7c8102fbf2ea8fa76560a757d476.mp4" autoplay loop muted playsinline aria-label="Football Player Detection"></video> | <video src="https://cdn.ul.run/v/3257bdeaf9a10c56220491608c1582f0.mp4" autoplay loop muted playsinline aria-label="People Fall Detection"></video> |
 |                                                               Vehicle Spare Parts Detection                                                                |                                                               Football Player Detection                                                                |                                                               People Fall Detection                                                                |
 
-## Why Use Ultralytics YOLO for Inference?
+To test images without writing code, open the [Predict tab in Ultralytics Platform](../platform/deploy/inference.md). Adjust the confidence threshold and compare the boxes with the per-class scores.
 
-Here's why you should consider YOLO26's predict mode for your various inference needs:
-
-- **Versatility:** Capable of running inference on images, videos, and even live streams.
-- **Performance:** Engineered for real-time, high-speed processing without sacrificing [accuracy](https://www.ultralytics.com/glossary/accuracy).
-- **Ease of Use:** Intuitive Python and CLI interfaces for rapid deployment and testing.
-- **Highly Customizable:** Various settings and parameters to tune the model's inference behavior according to your specific requirements.
-- **Production Ready:** Deploy models as [Ultralytics Platform inference endpoints](../platform/deploy/endpoints.md) with auto-scaling and monitoring, or run inference locally.
-
-### Key Features of Predict Mode
-
-YOLO26's predict mode is designed to be robust and versatile, featuring:
-
-- **Multiple Data Source Compatibility:** Whether your data is in the form of individual images, a collection of images, video files, or real-time video streams, predict mode has you covered.
-- **Streaming Mode:** Use the streaming feature to generate a memory-efficient generator of `Results` objects. Enable this by setting `stream=True` in the predictor's call method. Unlike the default behavior (`stream=False`), which returns a list containing all results, `stream=True` yields results one at a time, making it especially useful for long videos and live streams.
-- **Batch Processing:** Process multiple images or video frames in a single batch, further reducing total inference time.
-- **Integration Friendly:** Easily integrate with existing data pipelines and other software components, thanks to its flexible API.
-
-Ultralytics YOLO models return either a Python list of `Results` objects or a memory-efficient generator of `Results` objects when `stream=True` is passed to the model during inference:
-
-!!! example "Predict"
-
-    === "Return a list with `stream=False`"
-
-        ```python
-        from ultralytics import YOLO
-
-        # Load a model
-        model = YOLO("yolo26n.pt")  # pretrained YOLO26n model
-
-        # Run batched inference on a list of images
-        results = model(["image1.jpg", "image2.jpg"])  # return a list of Results objects
-
-        # Process results list
-        for result in results:
-            boxes = result.boxes  # Boxes object for bounding box outputs
-            masks = result.masks  # Masks object for segmentation masks outputs
-            keypoints = result.keypoints  # Keypoints object for pose outputs
-            probs = result.probs  # Probs object for classification outputs
-            obb = result.obb  # Oriented boxes object for OBB outputs
-            result.show()  # display to screen
-            result.save(filename="result.jpg")  # save to disk
-        ```
-
-    === "Return a generator with `stream=True`"
-
-        ```python
-        from ultralytics import YOLO
-
-        # Load a model
-        model = YOLO("yolo26n.pt")  # pretrained YOLO26n model
-
-        # Run batched inference on a list of images
-        results = model(["image1.jpg", "image2.jpg"], stream=True)  # return a generator of Results objects
-
-        # Process results generator
-        for result in results:
-            boxes = result.boxes  # Boxes object for bounding box outputs
-            masks = result.masks  # Masks object for segmentation masks outputs
-            keypoints = result.keypoints  # Keypoints object for pose outputs
-            probs = result.probs  # Probs object for classification outputs
-            obb = result.obb  # Oriented boxes object for OBB outputs
-            result.show()  # display to screen
-            result.save(filename="result.jpg")  # save to disk
-        ```
+[![Ultralytics Platform showing fruit and vegetable detections with the confidence of each one and the inference time](https://cdn.ul.run/i/platform-model-predict-tab-with-detections-overlay.avif)](https://platform.ultralytics.com)
 
 ## Inference Sources
 
-YOLO26 can process different types of input sources for inference, as shown in the table below. The sources include static images, video streams, and various data formats. The table also indicates whether each source can be used in streaming mode with the argument `stream=True` ✅. Streaming mode is beneficial for processing videos or live streams as it creates a generator of results instead of loading all frames into memory.
+Predict reads images only from `source`; `data` and `split` choose images for [validation](val.md), not here. To predict on one split of a dataset, pass its image directory, for example `source=path/to/dataset/images/test`. The table marks sources that load step by step with ✅. Use `stream=True` to iterate over them without retaining every result.
 
-!!! tip
-
-    Use `stream=True` for processing long videos or large datasets to efficiently manage memory. When `stream=False`, the results for all frames or data points are stored in memory, which can quickly add up and cause out-of-memory errors for large inputs. In contrast, `stream=True` utilizes a generator, which only keeps the results of the current frame or data point in memory, significantly reducing memory consumption and preventing out-of-memory issues.
-
-| Source                                                | Example                                    | Type            | Notes                                                                                        |
-| ----------------------------------------------------- | ------------------------------------------ | --------------- | -------------------------------------------------------------------------------------------- |
-| image                                                 | `'image.jpg'`                              | `str` or `Path` | Single image file.                                                                           |
-| URL                                                   | `'https://ultralytics.com/images/bus.jpg'` | `str`           | URL to an image.                                                                             |
-| screenshot                                            | `'screen'`                                 | `str`           | Capture a screenshot.                                                                        |
-| PIL                                                   | `Image.open('image.jpg')`                  | `PIL.Image`     | HWC format with RGB channels.                                                                |
-| [OpenCV](https://www.ultralytics.com/glossary/opencv) | `cv2.imread('image.jpg')`                  | `np.ndarray`    | HWC format with BGR channels `uint8 (0-255)`.                                                |
-| NumPy                                                 | `np.zeros((640,1280,3))`                   | `np.ndarray`    | HWC format with BGR channels `uint8 (0-255)`.                                                |
-| torch                                                 | `torch.zeros(16,3,320,640)`                | `torch.Tensor`  | BCHW format with RGB channels `float32 (0.0-1.0)`.                                           |
-| CSV                                                   | `'sources.csv'`                            | `str` or `Path` | CSV file containing paths to images, videos, or directories.                                 |
-| video ✅                                              | `'video.mp4'`                              | `str` or `Path` | Video file in formats like MP4, AVI, etc.                                                    |
-| directory ✅                                          | `'path/'`                                  | `str` or `Path` | Path to a directory containing images or videos.                                             |
-| glob ✅                                               | `'path/*.jpg'`                             | `str`           | Glob pattern to match multiple files. Use the `*` character as a wildcard.                   |
-| YouTube ✅                                            | `'https://youtu.be/LNwODJXcvt4'`           | `str`           | URL to a YouTube video.                                                                      |
-| stream ✅                                             | `'rtsp://example.com/media.mp4'`           | `str`           | URL for streaming protocols such as RTSP, RTMP, TCP, or an IP address.                       |
-| multi-stream ✅                                       | `'list.streams'`                           | `str` or `Path` | `*.streams` text file with one stream URL per row, i.e., 8 streams will run at batch-size 8. |
-| webcam ✅                                             | `0`                                        | `int`           | Index of the connected camera device to run inference on.                                    |
+| Source                                                | Example                                    | Type            | Notes                                                                                          |
+| ----------------------------------------------------- | ------------------------------------------ | --------------- | ---------------------------------------------------------------------------------------------- |
+| image                                                 | `'image.jpg'`                              | `str` or `Path` | Single image file.                                                                             |
+| URL                                                   | `'https://ultralytics.com/images/bus.jpg'` | `str`           | URL to an image, PDF, or video file.                                                           |
+| screenshot ✅                                         | `'screen'`                                 | `str`           | Capture the screen continuously until stopped.                                                 |
+| PIL                                                   | `Image.open('image.jpg')`                  | `PIL.Image`     | HWC format with RGB channels. Open raw image bytes with `Image.open(io.BytesIO(data))`.        |
+| [OpenCV](https://www.ultralytics.com/glossary/opencv) | `cv2.imread('image.jpg')`                  | `np.ndarray`    | HWC format with BGR channels `uint8 (0-255)`.                                                  |
+| NumPy                                                 | `np.zeros((640, 1280, 3), dtype=np.uint8)` | `np.ndarray`    | HWC format with BGR channels `uint8 (0-255)`.                                                  |
+| torch                                                 | `torch.zeros(16,3,320,640)`                | `torch.Tensor`  | BCHW format with RGB channels `float32 (0.0-1.0)`.                                             |
+| list                                                  | `['image1.jpg', 'image2.jpg']`             | `list`          | Images run as one batch: paths, URLs, PIL, or arrays. PDFs, videos, and directories fail.      |
+| CSV                                                   | `'sources.csv'`                            | `str` or `Path` | CSV or TXT file with local paths, not links, to images, PDFs, videos, or directories.          |
+| PDF ✅                                                | `'document.pdf'`                           | `str` or `Path` | [PDF file](#documents) from Ultralytics 8.4.253, one result per page.                          |
+| video ✅                                              | `'video.mp4'`                              | `str` or `Path` | Video file in formats like MP4, AVI, etc.                                                      |
+| directory ✅                                          | `'path/'`                                  | `str` or `Path` | Path to a directory containing images or videos. PDFs in it are skipped.                       |
+| glob ✅                                               | `'path/*.jpg'`                             | `str`           | Glob pattern to match multiple files. Use the `*` character as a wildcard.                     |
+| YouTube ✅                                            | `'https://youtu.be/LNwODJXcvt4'`           | `str`           | URL to a YouTube video.                                                                        |
+| stream ✅                                             | `'rtsp://example.com/media.mp4'`           | `str`           | URL for streaming protocols such as RTSP, RTSPS, RTMP, RTMPS, TCP, UDP, RTP, or an IP address. |
+| multi-stream ✅                                       | `'list.streams'`                           | `str` or `Path` | `*.streams` text file with one stream URL per row, i.e., 8 streams will run at batch-size 8.   |
+| webcam ✅                                             | `0`                                        | `int`           | Index of the connected camera device to run inference on.                                      |
 
 Below are code examples for using each source type:
 
@@ -129,7 +97,7 @@ Below are code examples for using each source type:
 
     === "image"
 
-        Run inference on an image file.
+        [Run inference on an image file](https://academy.ultralytics.com/courses/train-your-first-yolo/predict-on-image).
         ```python
         from ultralytics import YOLO
 
@@ -145,18 +113,18 @@ Below are code examples for using each source type:
 
     === "screenshot"
 
-        Run inference on the current screen content as a screenshot.
+        Run inference on the screen. This source captures continuously until stopped, so use `stream=True` to get a generator of results.
         ```python
         from ultralytics import YOLO
 
         # Load a pretrained YOLO26n model
         model = YOLO("yolo26n.pt")
 
-        # Define current screenshot as source
+        # Define the screen as source
         source = "screen"
 
         # Run inference on the source
-        results = model(source)  # list of Results objects
+        results = model(source, stream=True)  # generator of Results objects
         ```
 
     === "URL"
@@ -249,14 +217,14 @@ Below are code examples for using each source type:
 
     === "CSV"
 
-        Run inference on a collection of images, URLs, videos, and directories listed in a CSV file.
+        Run inference on a collection of images, videos, and directories listed in a CSV file.
         ```python
         from ultralytics import YOLO
 
         # Load a pretrained YOLO26n model
         model = YOLO("yolo26n.pt")
 
-        # Define a path to a CSV file with images, URLs, videos and directories
+        # Define a path to a CSV file with images, videos and directories
         source = "path/to/file.csv"
 
         # Run inference on the source
@@ -332,7 +300,7 @@ Below are code examples for using each source type:
 
     === "Stream"
 
-        Use the stream mode to run inference on live video streams using RTSP, RTMP, TCP, or IP address protocols. If a single stream is provided, the model runs inference with a [batch size](https://www.ultralytics.com/glossary/batch-size) of 1. For multiple streams, a `.streams` text file can be used to perform batched inference, where the batch size is determined by the number of streams provided (e.g., batch-size 8 for 8 streams).
+        Use the stream mode to run inference on live video streams using RTSP, RTSPS, RTMP, RTMPS, TCP, UDP, RTP, or IP address protocols. If a single stream is provided, the model runs inference with a [batch size](https://www.ultralytics.com/glossary/batch-size) of 1. For multiple streams, a `.streams` text file can be used to perform batched inference, where the batch size is determined by the number of streams provided (e.g., batch-size 8 for 8 streams).
 
         ```python
         from ultralytics import YOLO
@@ -341,7 +309,7 @@ Below are code examples for using each source type:
         model = YOLO("yolo26n.pt")
 
         # Single stream with batch-size 1 inference
-        source = "rtsp://example.com/media.mp4"  # RTSP, RTMP, TCP, or IP streaming address
+        source = "rtsp://example.com/media.mp4"  # RTSP, RTSPS, RTMP, RTMPS, TCP, UDP, RTP, or IP streaming address
 
         # Run inference on the source
         results = model(source, stream=True)  # generator of Results objects
@@ -398,14 +366,14 @@ Below are code examples for using each source type:
 
 ### Fixed shape vs minimum rectangle (`rect`)
 
-By default, predict uses **`rect=True`**, which enables **minimum-rectangle** padding when possible. The image is scaled to fit inside `imgsz` and padded only to the nearest stride multiple, so the final tensor may be **smaller** than `imgsz`. Minimum-rectangle padding is only used when **all images in the batch have the same shape** and the backend supports it (PyTorch `.pt`, or dynamic ONNX / Triton). Otherwise, images are padded to the **full** `imgsz` target.
+By default, predict uses **`rect=True`**, which enables **minimum-rectangle** padding when possible. The image is scaled to fit inside `imgsz` and padded only to the nearest stride multiple, so the final tensor may be **smaller** than `imgsz`. Minimum-rectangle padding is only used when **all images in the batch have the same shape** and the backend supports it (PyTorch `.pt`, or a dynamic-shape export such as dynamic ONNX). Otherwise, images are padded to the **full** `imgsz` target. Depth and RT-DETR models ignore `rect` and stretch every image to the full `imgsz` without padding.
 
-Use **`rect=False`** to always pad to the full `imgsz` target. This is recommended when you need a fixed input size to match exported models (ONNX, TensorRT, etc.).
+Use **`rect=False`** to always use the full `imgsz` target. This is recommended when you need a fixed input size to match exported models (ONNX, TensorRT, etc.).
 
 **Integer vs tuple `imgsz`**
 
 - An **integer** `imgsz=640` becomes a square target `(640, 640)` after stride rounding.
-- A **tuple** `imgsz=(384, 672)` sets a rectangular target. With `rect=True` and `auto=True`, the actual tensor can be smaller than this target.
+- A **tuple** `imgsz=(384, 672)` sets a rectangular target. With `rect=True`, the actual tensor can be smaller than this target.
 
 **Training vs predict/export**
 
@@ -441,6 +409,39 @@ Visualization arguments:
 {% from "macros/visualization-args.md" import param_table %}
 {{ param_table() }}
 
+## Inference Devices
+
+`device` takes PyTorch device names for every model format, so the same value selects the same hardware whether you run a `.pt` checkpoint or an exported model. Leave it unset to use the best available device. Each runtime maps the name onto its own hardware, and [validation](val.md) and [benchmarking](benchmark.md) take the same values:
+
+| Format                                                       | unset              | `cpu`      | `0` or `cuda:0`                       | `mps`     | `xpu`                                   | `npu`                                 |
+| ------------------------------------------------------------ | ------------------ | ---------- | ------------------------------------- | --------- | --------------------------------------- | ------------------------------------- |
+| PyTorch `.pt`, [TorchScript](../integrations/torchscript.md) | CUDA GPU, else CPU | CPU        | NVIDIA GPU                            | Apple GPU | Intel GPU                               | Huawei Ascend NPU                     |
+| [ExportedProgram](../integrations/pt2.md)                    | CUDA GPU, else CPU | CPU        | NVIDIA GPU                            | Apple GPU | Intel GPU                               | Huawei Ascend NPU                     |
+| [ONNX](../integrations/onnx.md)                              | CUDA GPU, else CPU | CPU        | NVIDIA GPU (CUDA), AMD GPU (MIGraphX) | Core ML   | -                                       | -                                     |
+| [TensorRT](../integrations/tensorrt.md)                      | NVIDIA GPU         | NVIDIA GPU | NVIDIA GPU                            | -         | -                                       | -                                     |
+| [OpenVINO](../integrations/openvino.md)                      | OpenVINO AUTO      | Intel CPU  | -                                     | -         | Intel GPU (`xpu:1` is OpenVINO `GPU.1`) | Intel NPU                             |
+| [LiteRT](../integrations/litert.md)                          | CPU                | CPU        | -                                     | -         | Intel GPU through the OpenVINO plugin   | Intel NPU through the OpenVINO plugin |
+| [PaddlePaddle](../integrations/paddlepaddle.md)              | CUDA GPU, else CPU | CPU        | NVIDIA GPU                            | -         | -                                       | -                                     |
+
+`-` means the runtime has no backend for that device. TorchScript exports of YOLO26 and YOLO11 fail on `mps` at the first prediction, see [TorchScript limitations](../integrations/torchscript.md#limitations-and-troubleshooting). ONNX, TensorRT and PaddlePaddle check the name with PyTorch first, so they reject a device PyTorch cannot see and otherwise run on their default hardware. OpenVINO warns and falls back to AUTO when a requested Intel device is missing, and the LiteRT Intel plugin falls back to CPU. Other formats choose their own hardware: [CoreML](../integrations/coreml.md) runs on the Apple Neural Engine and CPU, [Edge TPU](../integrations/edge-tpu.md) takes `tpu:0`, [NCNN](../integrations/ncnn.md) takes `vulkan:0` for its Vulkan GPU path, and the remaining formats run on their target's CPU or accelerator. The older `intel:cpu`, `intel:gpu` and `intel:npu` names still work as deprecated aliases for `cpu`, `xpu` and `npu`.
+
+!!! example
+
+    === "Python"
+
+        ```python
+        from ultralytics import YOLO
+
+        model = YOLO("yolo26n_openvino_model/")
+        results = model("https://ultralytics.com/images/bus.jpg", device="npu")  # Intel NPU
+        ```
+
+    === "CLI"
+
+        ```bash
+        yolo predict model=yolo26n_openvino_model/ source='https://ultralytics.com/images/bus.jpg' device=npu
+        ```
+
 ## Image and Video Formats
 
 YOLO26 supports various image and video formats, as specified in [ultralytics/data/utils.py](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/data/utils.py). See the tables below for the valid suffixes and example predict commands.
@@ -451,7 +452,7 @@ The below table contains valid Ultralytics image formats.
 
 !!! note
 
-    HEIC/HEIF formats require `pi-heif`, which is installed automatically on first use. AVIF is supported natively by Pillow.
+    HEIC/HEIF formats require `pillow-heif`, which is installed automatically on first use. AVIF is supported natively by Pillow.
 
 | Image Suffixes | Example Predict Command          | Reference                                                                  |
 | -------------- | -------------------------------- | -------------------------------------------------------------------------- |
@@ -488,6 +489,16 @@ The below table contains valid Ultralytics video formats.
 | `.wmv`         | `yolo predict source=video.wmv`  | [Windows Media Video](https://en.wikipedia.org/wiki/Windows_Media_Video)         |
 | `.webm`        | `yolo predict source=video.webm` | [WebM Project](https://en.wikipedia.org/wiki/WebM)                               |
 
+### Documents
+
+From Ultralytics 8.4.253, every YOLO task accepts a `.pdf` path or URL, for example
+`yolo predict source=document.pdf`. Each page is rendered at 150 dpi and returns one `Results` object, so use
+`stream=True` for long files. The first PDF installs `pypdfium2`.
+
+Pass a PDF by its path, its URL, or a glob such as `'path/*.pdf'`. A directory source skips the PDFs in it, and a
+directory with only PDFs raises `FileNotFoundError`. PDF paths in a Python list are not supported. To extract the text of
+each page, use [YOLO26-OCR](../guides/ocr.md).
+
 ## Working with Results
 
 All Ultralytics `predict()` calls will return a list of `Results` objects:
@@ -516,12 +527,14 @@ All Ultralytics `predict()` calls will return a list of `Results` objects:
 | --------------- | ------------------------ | ---------------------------------------------------------------------------------------- |
 | `orig_img`      | `np.ndarray`             | The original image as a NumPy array.                                                     |
 | `orig_shape`    | `tuple`                  | The original image shape in (height, width) format.                                      |
-| `boxes`         | `Boxes, optional`        | A Boxes object containing the detection bounding boxes.                                  |
-| `masks`         | `Masks, optional`        | A Masks object containing the detection masks.                                           |
-| `probs`         | `Probs, optional`        | A Probs object containing probabilities of each class for classification task.           |
-| `keypoints`     | `Keypoints, optional`    | A Keypoints object containing detected keypoints for each object.                        |
-| `obb`           | `OBB, optional`          | An OBB object containing oriented bounding boxes.                                        |
-| `semantic_mask` | `SemanticMask, optional` | A SemanticMask object containing a dense per-pixel class map.                            |
+| `boxes`         | `Boxes, optional`        | [Detection](../tasks/detect.md) boxes, class IDs, and confidence scores.                 |
+| `masks`         | `Masks, optional`        | One binary mask per object from [instance segmentation](../tasks/segment.md).            |
+| `semantic_mask` | `SemanticMask, optional` | One class ID per pixel from [semantic segmentation](../tasks/semantic.md).               |
+| `depth`         | `DepthMap, optional`     | Estimated distances in meters from [depth estimation](../tasks/depth.md).                |
+| `probs`         | `Probs, optional`        | Whole-image [classification](../tasks/classify.md) probabilities.                        |
+| `keypoints`     | `Keypoints, optional`    | Landmarks for each object from [pose estimation](../tasks/pose.md).                      |
+| `obb`           | `OBB, optional`          | [Oriented bounding boxes](../tasks/obb.md), class IDs, and confidence scores.            |
+| `texts`         | `list[dict], optional`   | Text read by [YOLO26-OCR](../guides/ocr.md#ocr-results) models, in reading order.        |
 | `speed`         | `dict`                   | A dictionary of preprocess, inference, and postprocess speeds in milliseconds per image. |
 | `names`         | `dict`                   | A dictionary mapping class indices to class names.                                       |
 | `path`          | `str`                    | The path to the image file.                                                              |
@@ -531,7 +544,7 @@ All Ultralytics `predict()` calls will return a list of `Results` objects:
 
 Which fields below populate depends on your model's task — [compare detection, segmentation, semantic segmentation, depth estimation, classification, pose, and OBB](../tasks/index.md) if you haven't picked one yet. Each prediction returns one `Results` object per image or frame. The common fields above are always available, while the
 task-specific prediction data is stored in the fields below. YOLO coordinate and confidence tensors are
-`torch.float32`; probability tensors are `torch.float32` unless half precision is used, then `torch.float16`. After `result.numpy()`, tensors become NumPy arrays with matching NumPy dtypes.
+`torch.float32`; probability tensors are `torch.float32` unless the model runs in FP16 (`quantize=16` with a PyTorch or TorchScript model off CPU, an FP16 ExportedProgram, or an ONNX model with FP16 inputs), then `torch.float16`. After `result.numpy()`, tensors become NumPy arrays with matching NumPy dtypes.
 Instance masks are `torch.uint8` binary tensors, while semantic masks use the smallest practical integer dtype for class
 IDs: `torch.uint8`, `torch.int16`, or `torch.int32`, depending on class count.
 
@@ -547,22 +560,32 @@ IDs: `torch.uint8`, `torch.int16`, or `torch.int32`, depending on class count.
 
 === "Segment"
 
-    | Attribute           | Type          | Shape         | Description                         |
-    | ------------------- | ------------- | ------------- | ----------------------------------- |
-    | `result.boxes`      | `Boxes`       | `(N)`         | Instance boxes/classes/confidences. |
-    | `result.masks`      | `Masks`       | `(N)`         | Instance masks.                     |
-    | `result.masks.data` | `torch.uint8` | `(N,H,W)`     | Binary masks, values `0` or `1`.    |
-    | `result.masks.xy`   | `np.float32`  | `list[(P,2)]` | Pixel polygons.                     |
-    | `result.masks.xyn`  | `np.float32`  | `list[(P,2)]` | Normalized polygons.                |
+    | Attribute           | Type            | Shape         | Description                         |
+    | ------------------- | --------------- | ------------- | ----------------------------------- |
+    | `result.masks`      | `Masks`         | `(N)`         | Instance masks.                     |
+    | `result.masks.data` | `torch.uint8`   | `(N,H,W)`     | Binary masks, values `0` or `1`.    |
+    | `result.masks.xy`   | `np.float32`    | `list[(P,2)]` | Pixel polygons.                     |
+    | `result.masks.xyn`  | `np.float32`    | `list[(P,2)]` | Normalized polygons.                |
+    | `result.boxes`      | `Boxes`         | `(N)`         | Instance boxes/classes/confidences. |
+    | `result.boxes.cls`  | `torch.float32` | `(N,)`        | Class IDs; cast to `int` for names. |
 
 === "Semantic"
 
-    | Attribute                   | Type                                            | Shape   | Description                                         |
-    | --------------------------- | ----------------------------------------------- | ------- | --------------------------------------------------- |
-    | `result.semantic_mask`      | `SemanticMask`                                  | `(H,W)` | Dense class map.                                    |
-    | `result.semantic_mask.data` | `torch.uint8`<br>`torch.int16`<br>`torch.int32` | `(H,W)` | Per-pixel class IDs, dtype selected by class count. |
-    | `result.masks`              | -                                               | -       | No instance masks.                                  |
-    | `result.boxes`              | -                                               | -       | No instance boxes/confidences.                      |
+    | Attribute                   | Type                                            | Shape   | Description                               |
+    | --------------------------- | ----------------------------------------------- | ------- | ----------------------------------------- |
+    | `result.semantic_mask`      | `SemanticMask`                                  | `(H,W)` | Dense class map.                          |
+    | `result.semantic_mask.data` | `torch.uint8`<br>`torch.int16`<br>`torch.int32` | `(H,W)` | Class IDs; dtype selected by class count. |
+    | `result.masks`              | -                                               | -       | No instance masks.                        |
+    | `result.boxes`              | -                                               | -       | No instance boxes/confidences.            |
+
+=== "Depth"
+
+    | Attribute           | Type           | Shape   | Description                                              |
+    | ------------------- | -------------- | ------- | -------------------------------------------------------- |
+    | `result.depth`      | `DepthMap`     | `(H,W)` | Dense per-pixel depth map.                               |
+    | `result.depth.data` | `torch.Tensor` | `(H,W)` | Depth values in meters; call `.cpu().numpy()` for NumPy. |
+    | `result.boxes`      | -              | -       | No instance boxes.                                       |
+    | `result.masks`      | -              | -       | No instance masks.                                       |
 
 === "Classify"
 
@@ -578,11 +601,11 @@ IDs: `torch.uint8`, `torch.int16`, or `torch.int32`, depending on class count.
 
     | Attribute               | Type            | Shape       | Description                                |
     | ----------------------- | --------------- | ----------- | ------------------------------------------ |
-    | `result.boxes`          | `Boxes`         | `(N)`       | Instance boxes.                            |
     | `result.keypoints`      | `Keypoints`     | `(N)`       | Keypoints.                                 |
     | `result.keypoints.data` | `torch.float32` | `(N,K,2/3)` | `x,y` plus optional visibility/confidence. |
     | `result.keypoints.xy`   | `torch.float32` | `(N,K,2)`   | Pixel keypoints.                           |
     | `result.keypoints.xyn`  | `torch.float32` | `(N,K,2)`   | Normalized keypoints.                      |
+    | `result.boxes`          | `Boxes`         | `(N)`       | Instance boxes.                            |
 
 === "OBB"
 
@@ -590,30 +613,32 @@ IDs: `torch.uint8`, `torch.int16`, or `torch.int32`, depending on class count.
     | --------------------- | --------------- | --------- | ---------------------------------------- |
     | `result.obb`          | `OBB`           | `(N)`     | Oriented boxes.                          |
     | `result.obb.data`     | `torch.float32` | `(N,7/8)` | Raw rotated boxes with confidence/class. |
-    | `result.obb.xywhr`    | `torch.float32` | `(N,5)`   | `xywhr` rotated boxes.                   |
+    | `result.obb.xywhr`    | `torch.float32` | `(N,5)`   | Center, width, height, and angle (rad).  |
     | `result.obb.xyxyxyxy` | `torch.float32` | `(N,4,2)` | Four corner points.                      |
     | `result.obb.conf`     | `torch.float32` | `(N,)`    | Confidence scores.                       |
 
 `Results` objects have the following methods:
 
-| Method        | Return Type            | Description                                                                                              |
-| ------------- | ---------------------- | -------------------------------------------------------------------------------------------------------- |
-| `update()`    | `None`                 | Updates the Results object with new data such as boxes, masks, probs, obb, keypoints, or semantic masks. |
-| `cpu()`       | `Results`              | Returns a copy of the Results object with all tensors moved to CPU memory.                               |
-| `numpy()`     | `Results`              | Returns a copy of the Results object with all tensors converted to NumPy arrays.                         |
-| `cuda()`      | `Results`              | Returns a copy of the Results object with all tensors moved to GPU memory.                               |
-| `to()`        | `Results`              | Returns a copy of the Results object with tensors moved to specified device and dtype.                   |
-| `new()`       | `Results`              | Creates a new Results object with the same image, path, names, and speed attributes.                     |
-| `plot()`      | `np.ndarray`           | Plots detection results on an input BGR image and returns the annotated image.                           |
-| `show()`      | `None`                 | Displays the image with annotated inference results.                                                     |
-| `save()`      | `str`                  | Saves annotated inference results image to file and returns the filename.                                |
-| `verbose()`   | `str`                  | Returns a log string for each task, detailing detection and classification outcomes.                     |
-| `save_txt()`  | `str`                  | Saves detection results to a text file and returns the path to the saved file.                           |
-| `save_crop()` | `None`                 | Saves cropped detection images to specified directory.                                                   |
-| `summary()`   | `List[Dict[str, Any]]` | Converts inference results to a summarized dictionary with optional normalization.                       |
-| `to_df()`     | `DataFrame`            | Converts detection results to a Polars DataFrame.                                                        |
-| `to_csv()`    | `str`                  | Converts detection results to CSV format.                                                                |
-| `to_json()`   | `str`                  | Converts detection results to JSON format.                                                               |
+| Method        | Return Type            | Description                                                                                                     |
+| ------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `update()`    | `None`                 | Updates the Results object with new data such as boxes, masks, probs, obb, keypoints, semantic masks, or depth. |
+| `cpu()`       | `Results`              | Returns a copy of the Results object with all tensors moved to CPU memory.                                      |
+| `numpy()`     | `Results`              | Returns a copy of the Results object with all tensors converted to NumPy arrays.                                |
+| `cuda()`      | `Results`              | Returns a copy of the Results object with all tensors moved to GPU memory.                                      |
+| `to()`        | `Results`              | Returns a copy of the Results object with tensors moved to specified device and dtype.                          |
+| `new()`       | `Results`              | Creates a new Results object with the same image, path, names, and speed attributes.                            |
+| `plot()`      | `np.ndarray`           | Plots detection results on an input BGR image and returns the annotated image.                                  |
+| `show()`      | `None`                 | Displays the image with annotated inference results.                                                            |
+| `save()`      | `str`                  | Saves annotated inference results image to file and returns the filename.                                       |
+| `verbose()`   | `str`                  | Returns a log string for each task, detailing detection and classification outcomes.                            |
+| `save_txt()`  | `str`                  | Saves detection results to a text file and returns the path to the saved file.                                  |
+| `save_crop()` | `None`                 | Saves cropped detection images to specified directory.                                                          |
+| `summary()`   | `List[Dict[str, Any]]` | Converts inference results to a summarized dictionary with optional normalization.                              |
+| `to_df()`     | `Polars`               | Returns a built-in table of row dictionaries. Select a column with `table["confidence"]`.                       |
+| `to_csv()`    | `str`                  | Converts detection results to CSV format.                                                                       |
+| `to_json()`   | `str`                  | Converts detection results to JSON format.                                                                      |
+
+For a third-party Polars DataFrame, use `polars.DataFrame(result.to_df())` with Polars installed.
 
 For more details see the [`Results` class documentation](../reference/engine/results.md).
 
@@ -747,8 +772,8 @@ Here is a table for the `Keypoints` class methods and properties, including thei
 | `numpy()` | Method                    | Returns the keypoints tensor as a NumPy array.                    |
 | `cuda()`  | Method                    | Returns the keypoints tensor on GPU memory.                       |
 | `to()`    | Method                    | Returns the keypoints tensor with the specified device and dtype. |
-| `xyn`     | Property (`torch.Tensor`) | A list of normalized keypoints represented as tensors.            |
-| `xy`      | Property (`torch.Tensor`) | A list of keypoints in pixel coordinates represented as tensors.  |
+| `xyn`     | Property (`torch.Tensor`) | Normalized keypoint coordinates with shape `(N,K,2)`.             |
+| `xy`      | Property (`torch.Tensor`) | Keypoint coordinates in pixels with shape `(N,K,2)`.              |
 | `conf`    | Property (`torch.Tensor`) | Returns confidence values of keypoints if available, else None.   |
 
 For more details see the [`Keypoints` class documentation](../reference/engine/results.md#ultralytics.engine.results.Keypoints).
@@ -824,7 +849,7 @@ Here is a table for the `OBB` class methods and properties, including their name
 | `xyxyxyxy`  | Property (`torch.Tensor`) | Return the rotated boxes in xyxyxyxy format.                          |
 | `xyxyxyxyn` | Property (`torch.Tensor`) | Return the rotated boxes in xyxyxyxy format normalized by image size. |
 
-For more details see the [`OBB` class documentation](../reference/engine/results.md#ultralytics.engine.results.OBB).
+In `xywhr`, the width can be the shorter side, so [convert the boxes](../tasks/obb.md#results-output) before you compare their angles. For more details see the [`OBB` class documentation](../reference/engine/results.md#ultralytics.engine.results.OBB).
 
 ## Plotting Results
 
@@ -863,7 +888,7 @@ The `plot()` method supports various arguments to customize the output:
 | Argument     | Type                         | Description                                                                | Default           |
 | ------------ | ---------------------------- | -------------------------------------------------------------------------- | ----------------- |
 | `conf`       | `bool`                       | Include detection confidence scores.                                       | `True`            |
-| `line_width` | `float`                      | Line width of bounding boxes. Scales with image size if `None`.            | `None`            |
+| `line_width` | `int`                        | Line width of bounding boxes. Scales with image size if `None`.            | `None`            |
 | `font_size`  | `float`                      | Text font size. Scales with image size if `None`.                          | `None`            |
 | `font`       | `str`                        | Font name for text annotations.                                            | `'Arial.ttf'`     |
 | `pil`        | `bool`                       | Return image as a PIL Image object.                                        | `False`           |
@@ -878,11 +903,41 @@ The `plot()` method supports various arguments to customize the output:
 | `save`       | `bool`                       | Save the annotated image to a file specified by `filename`.                | `False`           |
 | `filename`   | `str`                        | Path and name of the file to save the annotated image if `save` is `True`. | `None`            |
 | `color_mode` | `str`                        | Specify the color mode, e.g., 'instance' or 'class'.                       | `'class'`         |
-| `txt_color`  | `tuple[int, int, int]`       | BGR text color for bounding box and image classification label.            | `(255, 255, 255)` |
+| `txt_color`  | `tuple[int, int, int]`       | BGR text color for classification labels.                                  | `(255, 255, 255)` |
+
+### Custom Class Colors
+
+`plot()` has no `colors` argument: with the default `color_mode='class'`, each class's color comes from the model. To choose them, add a `colors` list of quoted `"#rrggbb"` strings, indexed by class id, to your [dataset YAML](../datasets/detect/index.md#ultralytics-yolo-format) before training. The trained model saves the list, so `plot()`, `show=True` and `save=True` draw that class's boxes, oriented boxes, masks and labels in it, and exported models keep it. Classes beyond the end of the list use the default palette, and a list with any malformed entry is ignored with a warning. On [Ultralytics Platform](../platform/data/annotation.md#class-colors), the colors you pick on a dataset's **Classes** tab reach models trained on it the same way.
+
+!!! example "Class colors from the dataset YAML"
+
+    === "dataset.yaml"
+
+        ```yaml
+        path: datasets/ppe
+        train: images/train
+        val: images/val
+        names:
+            0: helmet
+            1: no-helmet
+        colors: ["#00c853", "#ff1744"] # helmet green, no-helmet red
+        ```
+
+    === "Python"
+
+        ```python
+        from ultralytics import YOLO
+
+        model = YOLO("yolo26n.pt")
+        model.train(data="dataset.yaml", epochs=100)  # the trained model stores the colors
+
+        results = model("site.jpg")
+        results[0].plot()  # helmets green, missing helmets red
+        ```
 
 ## Thread-Safe Inference
 
-Ensuring thread safety during inference is crucial when you are running multiple YOLO models in parallel across different threads. Thread-safe inference guarantees that each thread's predictions are isolated and do not interfere with one another, avoiding race conditions and ensuring consistent and reliable outputs.
+Ensuring [thread safety during inference](../guides/yolo-thread-safe-inference.md) is crucial when you are running multiple YOLO models in parallel across different threads. Thread-safe inference guarantees that each thread's predictions are isolated and do not interfere with one another, avoiding race conditions and ensuring consistent and reliable outputs.
 
 When using YOLO models in a multi-threaded application, it's important to instantiate separate model objects for each thread or employ thread-local storage to prevent conflicts:
 
@@ -906,8 +961,6 @@ When using YOLO models in a multi-threaded application, it's important to instan
     Thread(target=thread_safe_predict, args=("yolo26n.pt", "image1.jpg")).start()
     Thread(target=thread_safe_predict, args=("yolo26n.pt", "image2.jpg")).start()
     ```
-
-For an in-depth look at thread-safe inference with YOLO models and step-by-step instructions, please refer to our [YOLO Thread-Safe Inference Guide](../guides/yolo-thread-safe-inference.md). This guide will provide you with all the necessary information to avoid common pitfalls and ensure that your multi-threaded inference runs smoothly.
 
 ## Streaming Source `for`-loop
 
@@ -962,17 +1015,21 @@ Ready to move past a pretrained model? [Confirm your task fits your problem](../
 
 ## FAQ
 
+### Why did my Python prediction save no image?
+
+Python returns [Results objects](#working-with-results) by default. Pass `save=True` to write annotated images, or call `result.save(filename="output.jpg")` on an individual result. The CLI saves images by default.
+
 ### What is Ultralytics YOLO and its predict mode for real-time inference?
 
-Ultralytics YOLO is a state-of-the-art model for real-time [object detection](https://www.ultralytics.com/glossary/object-detection), [instance segmentation](../tasks/segment.md), [semantic segmentation](../tasks/semantic.md), [depth estimation](../tasks/depth.md), and [classification](../tasks/classify.md). Its **predict mode** allows users to perform high-speed inference on various data sources such as images, videos, and live streams. Designed for performance and versatility, it also offers batch processing and streaming modes. For more details on its features, check out the [Ultralytics YOLO predict mode](#key-features-of-predict-mode).
+Predict mode applies a trained model to new inputs. For video, use `stream=True` in Python to process results one frame at a time. Use [Track mode](track.md) if you need persistent IDs across frames.
 
 ### How can I run inference using Ultralytics YOLO on different data sources?
 
 Ultralytics YOLO can process a wide range of data sources, including individual images, videos, directories, URLs, and streams. You can specify the data source in the `model.predict()` call. For example, use `'image.jpg'` for a local image or `'https://ultralytics.com/images/bus.jpg'` for a URL. Check out the detailed examples for various [inference sources](#inference-sources) in the documentation.
 
-### How do I optimize YOLO inference speed and memory usage?
+### How do I control memory use during prediction?
 
-To optimize inference speed and manage memory efficiently, you can use the streaming mode by setting `stream=True` in the predictor's call method. The streaming mode generates a memory-efficient generator of `Results` objects instead of loading all frames into memory. For processing long videos or large datasets, streaming mode is particularly useful. Learn more about [streaming mode](#key-features-of-predict-mode).
+Use [streaming](#read-predictions-in-python) for long videos. Save or extract the values you need inside the loop. If a batch exceeds GPU memory, pass fewer images at a time for list inputs or reduce `batch` for a directory or video. Reducing `imgsz` also saves memory, but can affect [accuracy](https://www.ultralytics.com/glossary/accuracy).
 
 ### What inference arguments does Ultralytics YOLO support?
 
@@ -992,6 +1049,12 @@ results = model.predict(source)  # Results objects
 embeddings = model.embed(source)  # list of torch.Tensor embeddings
 ```
 
+To plot a whole dataset's embeddings on a 2D map, see [t-SNE Visualization of Image Embeddings](../guides/tsne-embedding-visualization.md).
+
 ### How can I visualize and save the results of YOLO predictions?
 
 After running inference with YOLO, the `Results` objects contain methods for displaying and saving annotated images. You can use methods like `result.show()` and `result.save(filename="result.jpg")` to visualize and save the results. Any missing parent directories in the filename path are created automatically (e.g., `result.save("path/to/result.jpg")`). For a comprehensive list of these methods, refer to the [working with results](#working-with-results) section.
+
+### What license do I need to run Ultralytics YOLO inference in production?
+
+If you use [predict mode](#inference-sources) in a private production workflow, such as detecting vehicle spare parts on a manufacturing line, you need an Ultralytics Enterprise License unless you open-source your entire project under AGPL-3.0. This requirement does not apply if you hold rights to use Ultralytics YOLO under a separate agreement with Ultralytics or one of its authorized licensees. For a closed-source project, the licensing options are the same whether inference runs on-premises, at a customer site or behind a product, SaaS platform or API. The [license checker for production inference](https://www.ultralytics.com/license#license-qualification-survey) recommends a license for your use case in a few questions.

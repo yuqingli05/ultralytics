@@ -16,14 +16,11 @@ class QueueManager(BaseSolution):
         counts (int): The current count of objects in the queue.
         rect_color (tuple[int, int, int]): BGR color tuple for drawing the queue region rectangle.
         region_length (int): The number of points defining the queue region.
-        track_line (list[tuple[int, int]]): List of track line coordinates.
-        track_history (dict[int, list[tuple[int, int]]]): Dictionary storing tracking history for each object.
 
     Methods:
         initialize_region: Initialize the queue region.
         process: Process a single frame for queue management.
         extract_tracks: Extract object tracks from the current frame.
-        store_tracking_history: Store the tracking history for an object.
         display_output: Display the processed output.
 
     Examples:
@@ -43,6 +40,7 @@ class QueueManager(BaseSolution):
         self.counts = 0  # Queue counts information
         self.rect_color = (255, 255, 255)  # Rectangle color for visualization
         self.region_length = len(self.region)  # Store region length for further usage
+        self.tests = self._polygon_tests([self.region])
 
     def process(self, im0) -> SolutionResults:
         """Process queue management for a single frame of video.
@@ -65,19 +63,10 @@ class QueueManager(BaseSolution):
         annotator.draw_region(reg_pts=self.region, color=self.rect_color, thickness=self.line_width * 2)  # Draw region
 
         for box, track_id, cls, conf in zip(self.boxes, self.track_ids, self.clss, self.confs):
-            # Draw bounding box and counting region
+            # Draw bounding box and label
             annotator.box_label(box, label=self.adjust_box_label(cls, conf, track_id), color=colors(track_id, True))
-            self.store_tracking_history(track_id, box)  # Store track history
-
-            # Cache frequently accessed attributes
-            track_history = self.track_history.get(track_id, [])
-
-            # Store previous position of track and check if the object is inside the counting region
-            prev_position = None
-            if len(track_history) > 1:
-                prev_position = track_history[-2]
-            if self.region_length >= 3 and prev_position and self.r_s.contains(self.Point(self.track_line[-1])):
-                self.counts += 1
+        if self.region_length >= 3 and len(self.track_ids):
+            self.counts = self._count_inside(self.tests, self._box_centers()[: len(self.track_ids)])[0]
 
         # Display queue counts
         annotator.queue_counts_display(

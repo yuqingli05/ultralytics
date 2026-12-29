@@ -1,7 +1,7 @@
 ---
 title: YOLO Results in Terminal via Sixel
 comments: true
-description: Display YOLO inference results directly in a VSCode terminal with the sixel protocol on Linux and macOS, ideal for remote SSH sessions and headless machines without a GUI.
+description: Display Ultralytics YOLO inference results directly in a VSCode terminal with the sixel protocol on Linux and macOS, ideal for remote SSH and headless machines.
 keywords: YOLO, inference results, VSCode terminal, sixel, display images in terminal, remote SSH, headless server, no GUI, Linux, macOS, iTerm2, image visualization, Ultralytics
 ---
 
@@ -19,17 +19,19 @@ When connecting to a remote machine over SSH, visualizing image results normally
 
 !!! warning "Linux and macOS only"
 
-    Only compatible with Linux and macOS. Check the [VSCode repository](https://github.com/microsoft/vscode), check [Issue status](https://github.com/microsoft/vscode/issues/198622), or [documentation](https://code.visualstudio.com/docs) for updates about Windows support to view images in terminal with `sixel`.
+    Only compatible with Linux and macOS. [Windows support](https://github.com/microsoft/vscode/issues/198622) for viewing images in the terminal with `sixel` is still under development.
 
-The VSCode compatible protocols for viewing images using the integrated terminal are [`sixel`](https://en.wikipedia.org/wiki/Sixel) and [`iTerm`](https://iterm2.com/documentation-images.html). This guide will demonstrate use of the `sixel` protocol.
+The VSCode-compatible protocols for viewing images in the integrated terminal are [`sixel`](https://en.wikipedia.org/wiki/Sixel) and [`iTerm`](https://iterm2.com/documentation-images.html). This guide demonstrates the `sixel` protocol.
 
 ## Process
 
-1. First, you must enable settings `terminal.integrated.enableImages` and `terminal.integrated.gpuAcceleration` in VSCode.
+1. First, enable `terminal.integrated.enableImages` and `terminal.integrated.gpuAcceleration` (`"auto"` is the default; `"on"` also works) in your VSCode `settings.json`.
 
-    ```yaml
-    "terminal.integrated.gpuAcceleration": "auto" # "auto" is default, can also use "on"
-    "terminal.integrated.enableImages": true
+    ```json
+    {
+        "terminal.integrated.gpuAcceleration": "auto",
+        "terminal.integrated.enableImages": true
+    }
     ```
 
     <p align="center">
@@ -42,7 +44,7 @@ The VSCode compatible protocols for viewing images using the integrated terminal
     pip install sixel
     ```
 
-3. Load a model and execute inference, then plot the results and store in a variable. See more about inference arguments and working with results on the [predict mode](../modes/predict.md) page.
+3. Load a model and [execute inference](../modes/predict.md), then plot the results and store them in a variable.
 
     ```{ .py .annotate }
     from ultralytics import YOLO
@@ -51,13 +53,13 @@ The VSCode compatible protocols for viewing images using the integrated terminal
     model = YOLO("yolo26n.pt")
 
     # Run inference on an image
-    results = model.predict(source="ultralytics/assets/bus.jpg")
+    results = model.predict(source="https://ultralytics.com/images/bus.jpg")
 
     # Plot inference results
     plot = results[0].plot()  # (1)!
     ```
 
-    1. See [plot method parameters](../modes/predict.md#plot-method-parameters) to see possible arguments to use.
+    1. The [plot method parameters](../modes/predict.md#plot-method-parameters) control what is drawn on the image.
 
 4. Now, use [OpenCV](https://www.ultralytics.com/glossary/opencv) to convert the `np.ndarray` to `bytes` data. Then use `io.BytesIO` to make a "file-like" object.
 
@@ -115,25 +117,25 @@ from ultralytics import YOLO
 model = YOLO("yolo26n.pt")
 
 # Run inference on an image
-results = model.predict(source="ultralytics/assets/bus.jpg")
+results = model.predict(source="https://ultralytics.com/images/bus.jpg")
 
 # Plot inference results
-plot = results[0].plot()  # (3)!
+plot = results[0].plot()  # (1)!
 
 # Results image as bytes
 im_bytes = cv2.imencode(
-    ".png",  # (1)!
+    ".png",  # (2)!
     plot,
-)[1].tobytes()  # (2)!
+)[1].tobytes()  # (3)!
 
 mem_file = io.BytesIO(im_bytes)
 w = SixelWriter()
 w.draw(mem_file)
 ```
 
-1. It's possible to use other image extensions as well.
-2. Only the object at index `1` that is returned is needed.
-3. See [plot method parameters](../modes/predict.md#plot-method-parameters) to see possible arguments to use.
+1. The [plot method parameters](../modes/predict.md#plot-method-parameters) control what is drawn on the image.
+2. It's possible to use other image extensions as well.
+3. Only the object at index `1` that is returned is needed.
 
 !!! tip "Clearing the image"
 
@@ -145,11 +147,13 @@ w.draw(mem_file)
 
 To view YOLO inference results in a VSCode terminal on macOS or Linux, follow these steps:
 
-1. Enable the necessary VSCode settings:
+1. Enable the necessary VSCode settings in `settings.json`:
 
-    ```yaml
-    "terminal.integrated.enableImages": true
-    "terminal.integrated.gpuAcceleration": "auto"
+    ```json
+    {
+        "terminal.integrated.enableImages": true,
+        "terminal.integrated.gpuAcceleration": "auto"
+    }
     ```
 
 2. Install the sixel library:
@@ -164,7 +168,7 @@ To view YOLO inference results in a VSCode terminal on macOS or Linux, follow th
     from ultralytics import YOLO
 
     model = YOLO("yolo26n.pt")
-    results = model.predict(source="ultralytics/assets/bus.jpg")
+    results = model.predict(source="https://ultralytics.com/images/bus.jpg")
     plot = results[0].plot()
     ```
 
@@ -185,7 +189,7 @@ For further details, visit the [predict mode](../modes/predict.md) page.
 
 ### Why does the sixel protocol only work on Linux and macOS?
 
-The sixel protocol is currently only supported on Linux and macOS because these platforms have native terminal capabilities compatible with sixel graphics. Windows support for terminal graphics using sixel is still under development. For updates on Windows compatibility, check the [VSCode Issue status](https://github.com/microsoft/vscode/issues/198622) and [documentation](https://code.visualstudio.com/docs).
+The sixel protocol is currently only supported on Linux and macOS because these platforms have native terminal capabilities compatible with sixel graphics. Windows support for terminal graphics using sixel is still [under development](https://github.com/microsoft/vscode/issues/198622).
 
 ### What if I encounter issues displaying images in the VSCode terminal?
 

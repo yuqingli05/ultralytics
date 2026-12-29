@@ -3,15 +3,15 @@
 
 from __future__ import annotations
 
-from copy import copy
 from pathlib import Path
 from typing import Any
 
-from ultralytics.models import yolo
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.tasks import DepthModel
-from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK
-from ultralytics.utils.plotting import plt_settings
+from ultralytics.utils import LOGGER, RANK
+from ultralytics.utils.plots import Plots
+
+from .val import DepthValidator
 
 
 class DepthTrainer(DetectionTrainer):
@@ -26,23 +26,9 @@ class DepthTrainer(DetectionTrainer):
         >>> trainer.train()
     """
 
-    def __init__(
-        self, cfg=DEFAULT_CFG, overrides: dict[str, Any] | None = None, _callbacks: dict | None = None
-    ) -> None:
-        """Initialize DepthTrainer."""
-        if overrides is None:
-            overrides = {}
-        overrides["task"] = "depth"
-        super().__init__(cfg, overrides, _callbacks)
-
-    def get_model(self, cfg: str | None = None, weights: str | None = None, verbose: bool = True) -> DepthModel:
-        """Return a DepthModel initialized with the given config and weights."""
-        model = DepthModel(
-            cfg, ch=self.data.get("channels", 3), nc=self.data["nc"], verbose=verbose and RANK in {-1, 0}
-        )
-        if weights:
-            model.load(weights)
-        return model
+    task = "depth"
+    model_cls = DepthModel
+    validator_cls = DepthValidator
 
     def preprocess_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Preprocess batch: normalize images and keep depth as float32."""
@@ -50,13 +36,6 @@ class DepthTrainer(DetectionTrainer):
         batch["depth"] = batch["depth"].float()
         return batch
 
-    def get_validator(self) -> yolo.depth.DepthValidator:
-        """Return a DepthValidator for model validation."""
-        return yolo.depth.DepthValidator(
-            self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks
-        )
-
-    @plt_settings()
     def plot_training_labels(self) -> None:
         """Plot the training-set GT depth distribution to ``labels.jpg``.
 
@@ -66,7 +45,6 @@ class DepthTrainer(DetectionTrainer):
         which has no identity". Instead, sample GT depth maps from the training set and plot a
         histogram of valid (``> 0``) depth values, annotated with basic statistics.
         """
-        import matplotlib.pyplot as plt
         import numpy as np
 
         LOGGER.info(f"Plotting labels to {self.save_dir / 'labels.jpg'}...")
@@ -99,44 +77,39 @@ class DepthTrainer(DetectionTrainer):
         vmin, vmax = float(values.min()), float(np.percentile(values, 99.5))
         mean, median, std = float(values.mean()), float(np.median(values)), float(values.std())
 
-        _, ax = plt.subplots(1, 1, figsize=(8, 6), tight_layout=True)
-        ax.hist(values, bins=100, range=(vmin, max(vmax, vmin + 1e-6)), color="#3b7dd8")
-        ax.axvline(mean, color="#d8643b", linestyle="--", linewidth=1.5, label=f"mean {mean:.2f} m")
-        ax.axvline(median, color="#3bd86b", linestyle="--", linewidth=1.5, label=f"median {median:.2f} m")
-        ax.set_xlabel("Depth (m)")
-        ax.set_ylabel("Pixels")
-        ax.set_title("Training Labels Depth Distribution")
-        ax.legend(loc="upper right", frameon=False)
-        stats = f"images: {sample_size}\nmin: {vmin:.2f} m\nmax: {values.max():.2f} m\nstd: {std:.2f} m"
-        ax.text(
-            0.98,
-            0.7,
-            stats,
-            transform=ax.transAxes,
-            ha="right",
-            va="top",
-            fontsize=9,
-            bbox={"boxstyle": "round", "facecolor": "white", "alpha": 0.6, "edgecolor": "none"},
+        counts, edges = np.histogram(values, bins=np.linspace(vmin, max(vmax, vmin + 1e-6), 101))
+        chart = Plots(1200, 820)
+        chart.panel(
+            "Depth distribution",
+            f"{sample_size} images   ·   Min {vmin:.2f} m   ·   Max {values.max():.2f} m   ·   Std {std:.2f} m",
         )
-        for spine in ax.spines.values():
-            spine.set_visible(False)
-
+        project = chart.axes((104, 132, 1040, 538), (vmin, edges[-1]), (0, counts.max()))
+        bins = project(edges, np.append(counts, 0)).astype(int)
+        for (x, y), (right, _) in zip(bins, bins[1:]):
+            if y < 670:
+                chart.rect(x, y, right - x - 1, 670 - y, Plots.palette[0])  # Pillow includes the right edge
+        for value, color in ((mean, Plots.palette[2]), (median, Plots.palette[1])):
+            if value <= edges[-1]:
+                x = project([value], [0])[0, 0]
+                chart.line([(x, 132), (x, 670)], color, 3)
+        chart.text(620, 724, "Depth (m)", 17)
+        chart.legend([(f"Mean {mean:.2f} m", Plots.palette[2]), (f"Median {median:.2f} m", Plots.palette[1])], 764)
         fname = self.save_dir / "labels.jpg"
-        plt.savefig(fname, dpi=200)
-        plt.close()
+        chart.image.save(fname, quality=92)
         if self.on_plot:
             self.on_plot(fname)
 
     def final_eval(self) -> None:
         """Run the standard final evaluation, then calibrate the saved checkpoints.
 
-        After training, fits the scale-only log-affine (``cal_a``/``cal_b``) on the validation
-        set and writes it into best.pt/last.pt, so the model outputs metric-scaled depth out of
-        the box. When ``plots`` is set, also writes ``val_batch{ni}_calibrated.jpg``
-        (RGB | GT | raw | calibrated) comparison panels.
+        After training, selects the log-affine calibration (``cal_a``/``cal_b``) on the validation
+        set — identity, the checkpoint's current calibration, or a scale-only refit, see
+        `calibrate_checkpoint` — and writes it into best.pt/last.pt, so the model outputs
+        metric-scaled depth out of the box. When ``plots`` is set, also writes
+        ``val_batch{ni}_calibrated.jpg`` (RGB | GT | raw | calibrated) comparison panels.
         """
         super().final_eval()
-        if RANK not in {-1, 0}:
+        if RANK not in {-1, 0} or not (self.best.exists() or self.last.exists()):
             return
         try:
             from .calibrate import calibrate_checkpoint
@@ -146,7 +119,7 @@ class DepthTrainer(DetectionTrainer):
             for ckpt in (self.best, self.last):
                 if ckpt.exists():
                     plot_dir = self.save_dir if self.args.plots and ckpt == plot_ckpt else None
-                    validation_path = self.data.get("val") or self.data.get("test")
+                    validation_path = self.data[self.args.split]
                     validation_split = None
                     if isinstance(validation_path, (str, Path)):
                         try:

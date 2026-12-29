@@ -41,7 +41,7 @@ class ParkingPtsSelection:
         draw_box: Draw a bounding box on the canvas using the provided coordinates.
         remove_last_bounding_box: Remove the last bounding box from the list and redraw the canvas.
         redraw_canvas: Redraw the canvas with the image and all bounding boxes.
-        save_to_json: Save the selected parking zone points to a JSON file with scaled coordinates.
+        save_to_json: Save the selected parking zone points to `bounding_boxes.json` with scaled coordinates.
 
     Examples:
         >>> parking_selector = ParkingPtsSelection()
@@ -58,12 +58,12 @@ class ParkingPtsSelection:
 
             install_cmd = {
                 "Linux": "sudo apt install python3-tk (Debian/Ubuntu) | sudo dnf install python3-tkinter (Fedora) | "
-                "sudo pacman -S tk (Arch)",
+                "sudo zypper install python3-tk (SLES/openSUSE) | sudo pacman -S tk (Arch)",
                 "Windows": "reinstall Python and enable the checkbox `tcl/tk and IDLE` on **Optional Features** during installation",
                 "Darwin": "reinstall Python from https://www.python.org/downloads/macos/ or `brew install python-tk`",
             }.get(platform.system(), "Unknown OS. Check your Python installation.")
 
-            LOGGER.warning(f" Tkinter is not configured or supported. Potential fix: {install_cmd}")
+            LOGGER.warning(f"Tkinter is not configured or supported. Potential fix: {install_cmd}")
             return
 
         if not check_imshow(warn=True):
@@ -76,15 +76,6 @@ class ParkingPtsSelection:
 
         self.canvas = self.tk.Canvas(self.master, bg="white")  # Canvas widget for displaying images
         self.canvas.pack(side=self.tk.BOTTOM)
-
-        self.image = None  # Variable to store the loaded image
-        self.canvas_image = None  # Reference to the image displayed on the canvas
-        self.canvas_max_width = None  # Maximum allowed width for the canvas
-        self.canvas_max_height = None  # Maximum allowed height for the canvas
-        self.rg_data = None  # Data for region annotation management
-        self.current_box = None  # Stores the currently selected bounding box
-        self.imgh = None  # Height of the current image
-        self.imgw = None  # Width of the current image
 
         # Button frame with buttons
         button_frame = self.tk.Frame(self.master)
@@ -109,29 +100,26 @@ class ParkingPtsSelection:
 
     def upload_image(self) -> None:
         """Upload and display an image on the canvas, resizing it to fit within specified dimensions."""
-        from PIL import Image, ImageTk  # Scoped import because ImageTk requires tkinter package
+        from PIL import Image, ImageOps, ImageTk  # Scoped import because ImageTk requires tkinter package
 
         file = self.filedialog.askopenfilename(filetypes=[("Image Files", "*.png *.jpg *.jpeg")])
         if not file:
             LOGGER.info("No image selected.")
             return
 
-        self.image = Image.open(file)
+        with Image.open(file) as im:
+            self.image = ImageOps.exif_transpose(im)
+            self.image.load()
         self.imgw, self.imgh = self.image.size
-        aspect_ratio = self.imgw / self.imgh
-        canvas_width = (
-            min(self.canvas_max_width, self.imgw) if aspect_ratio > 1 else int(self.canvas_max_height * aspect_ratio)
-        )
-        canvas_height = (
-            min(self.canvas_max_height, self.imgh) if aspect_ratio <= 1 else int(canvas_width / aspect_ratio)
-        )
+        gain = min(self.canvas_max_width / self.imgw, self.canvas_max_height / self.imgh, 1)
+        canvas_width, canvas_height = round(self.imgw * gain), round(self.imgh * gain)
 
         self.canvas.config(width=canvas_width, height=canvas_height)
         self.canvas_image = ImageTk.PhotoImage(self.image.resize((canvas_width, canvas_height)))
-        self.canvas.create_image(0, 0, anchor=self.tk.NW, image=self.canvas_image)
+        self.rg_data.clear()
+        self.current_box.clear()
+        self.redraw_canvas()
         self.canvas.bind("<Button-1>", self.on_canvas_click)
-
-        self.rg_data.clear(), self.current_box.clear()
 
     def on_canvas_click(self, event) -> None:
         """Handle mouse clicks to add points for bounding boxes on the canvas."""
@@ -153,6 +141,7 @@ class ParkingPtsSelection:
             self.messagebox.showwarning("Warning", "No bounding boxes to remove.")
             return
         self.rg_data.pop()
+        self.current_box.clear()
         self.redraw_canvas()
 
     def redraw_canvas(self) -> None:
@@ -163,16 +152,13 @@ class ParkingPtsSelection:
             self.draw_box(box)
 
     def save_to_json(self) -> None:
-        """Save the selected parking zone points to a JSON file with scaled coordinates."""
-        scale_w, scale_h = self.imgw / self.canvas.winfo_width(), self.imgh / self.canvas.winfo_height()
+        """Save the selected parking zone points to `bounding_boxes.json`, scaled to original image coordinates."""
+        scale_w = self.imgw / self.canvas.winfo_pixels(self.canvas["width"])  # winfo_width() includes the border
+        scale_h = self.imgh / self.canvas.winfo_pixels(self.canvas["height"])
         data = [{"points": [(int(x * scale_w), int(y * scale_h)) for x, y in box]} for box in self.rg_data]
 
-        from io import StringIO  # Function level import, as it's only required to store coordinates
-
-        write_buffer = StringIO()
-        json.dump(data, write_buffer, indent=4)
         with open("bounding_boxes.json", "w", encoding="utf-8") as f:
-            f.write(write_buffer.getvalue())
+            json.dump(data, f, indent=4)
         self.messagebox.showinfo("Success", "Bounding boxes saved to bounding_boxes.json")
 
 
@@ -186,9 +172,8 @@ class ParkingManagement(BaseSolution):
         json_file (str): Path to the JSON file containing parking region details.
         json (list[dict]): Loaded JSON data containing parking region information.
         pr_info (dict[str, int]): Dictionary storing parking information (Occupancy and Available spaces).
-        arc (tuple[int, int, int]): BGR color tuple for available region visualization.
-        occ (tuple[int, int, int]): BGR color tuple for occupied region visualization.
-        dc (tuple[int, int, int]): BGR color tuple for centroid visualization of detected objects.
+        arc (tuple[int, int, int]): BGR color tuple for available region visualization (red).
+        occ (tuple[int, int, int]): BGR color tuple for occupied region visualization (green).
 
     Methods:
         process: Process the input image for parking lot management and visualization.
@@ -196,12 +181,21 @@ class ParkingManagement(BaseSolution):
     Examples:
         >>> from ultralytics.solutions import ParkingManagement
         >>> parking_manager = ParkingManagement(model="yolo26n.pt", json_file="parking_regions.json")
-        >>> print(f"Occupied spaces: {parking_manager.pr_info['Occupancy']}")
-        >>> print(f"Available spaces: {parking_manager.pr_info['Available']}")
+        >>> results = parking_manager.process(cv2.imread("parking_lot.jpg"))
+        >>> print(f"Occupied spaces: {results.filled_slots}, Available spaces: {results.available_slots}")
     """
 
     def __init__(self, **kwargs: Any) -> None:
-        """Initialize the parking management system with a YOLO model and visualization settings."""
+        """Initialize the parking management system with a YOLO model and visualization settings.
+
+        Args:
+            **kwargs (Any): Keyword arguments passed to the parent class, including `json_file` (str), the path to the
+                JSON file with parking region points.
+
+        Raises:
+            ValueError: If `json_file` is not provided.
+        """
+        kwargs.setdefault("tracker", None)  # use every per-frame detection unless a tracker is requested
         super().__init__(**kwargs)
 
         self.json_file = self.CFG["json_file"]  # Load parking regions JSON data
@@ -211,12 +205,16 @@ class ParkingManagement(BaseSolution):
 
         with open(self.json_file, encoding="utf-8") as f:
             self.json = json.load(f)
+        self._slots = [
+            (p, *p[:, 0].min(0).tolist(), *p[:, 0].max(0).tolist())
+            for r in self.json
+            for p in (np.array(r["points"], dtype=np.int32).reshape((-1, 1, 2)),)
+        ]
 
         self.pr_info = {"Occupancy": 0, "Available": 0}  # Dictionary for parking information
 
         self.arc = (0, 0, 255)  # Available region color
         self.occ = (0, 255, 0)  # Occupied region color
-        self.dc = (255, 0, 189)  # Centroid color for each box
 
     def process(self, im0: np.ndarray) -> SolutionResults:
         """Process the input image for parking lot management and visualization.
@@ -231,7 +229,7 @@ class ParkingManagement(BaseSolution):
         Returns:
             (SolutionResults): Contains processed image `plot_im`, 'filled_slots' (number of occupied parking slots),
                 'available_slots' (number of available parking slots), and 'total_tracks' (total number of
-                tracked objects).
+                detected objects).
 
         Examples:
             >>> parking_manager = ParkingManagement(json_file="parking_regions.json")
@@ -242,18 +240,13 @@ class ParkingManagement(BaseSolution):
         available_slots, occupied_slots = len(self.json), 0
         annotator = SolutionAnnotator(im0, self.line_width)  # Initialize annotator
 
-        for region in self.json:
-            # Convert points to a NumPy array with the correct dtype and reshape properly
-            region_polygon = np.array(region["points"], dtype=np.int32).reshape((-1, 1, 2))
+        centers = self._box_centers().astype(int).tolist()
+        for region_polygon, x0, y0, x1, y1 in self._slots:
             region_occupied = False
-            for box, cls in zip(self.boxes, self.clss):
-                x0, y0, x1, y1 = self.get_enclosing_box(box)
-                xc, yc = int((x0 + x1) / 2), int((y0 + y1) / 2)
-                inside_distance = cv2.pointPolygonTest(region_polygon, (xc, yc), False)
-                if inside_distance >= 0:
-                    # cv2.circle(im0, (xc, yc), radius=self.line_width * 4, color=self.dc, thickness=-1)
+            for (xc, yc), cls in zip(centers, self.clss):
+                if x0 <= xc <= x1 and y0 <= yc <= y1 and cv2.pointPolygonTest(region_polygon, (xc, yc), False) >= 0:
                     annotator.display_objects_labels(
-                        im0, self.model.names[int(cls)], (104, 31, 17), (255, 255, 255), xc, yc, 10
+                        annotator.im, self.model.names[int(cls)], (104, 31, 17), (255, 255, 255), xc, yc, 10
                     )
                     region_occupied = True
                     break
@@ -262,12 +255,16 @@ class ParkingManagement(BaseSolution):
                 available_slots -= 1
             # Plot regions
             cv2.polylines(
-                im0, [region_polygon], isClosed=True, color=self.occ if region_occupied else self.arc, thickness=2
+                annotator.im,
+                [region_polygon],
+                isClosed=True,
+                color=self.occ if region_occupied else self.arc,
+                thickness=2,
             )
 
         self.pr_info["Occupancy"], self.pr_info["Available"] = occupied_slots, available_slots
 
-        annotator.display_analytics(im0, self.pr_info, (104, 31, 17), (255, 255, 255), 10)
+        annotator.display_analytics(annotator.im, self.pr_info, (104, 31, 17), (255, 255, 255), 10)
 
         plot_im = annotator.result()
         self.display_output(plot_im)  # Display output with base class function
@@ -277,5 +274,5 @@ class ParkingManagement(BaseSolution):
             plot_im=plot_im,
             filled_slots=self.pr_info["Occupancy"],
             available_slots=self.pr_info["Available"],
-            total_tracks=len(self.track_ids),
+            total_tracks=len(self.boxes),
         )

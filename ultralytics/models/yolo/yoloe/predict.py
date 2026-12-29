@@ -6,10 +6,11 @@ import torch
 from ultralytics.data.augment import LoadVisualPrompt
 from ultralytics.models.yolo.detect import DetectionPredictor
 from ultralytics.models.yolo.segment import SegmentationPredictor
+from ultralytics.utils.ops import letterbox_span
 
 
 class YOLOEVPDetectPredictor(DetectionPredictor):
-    """A class extending DetectionPredictor for YOLO-EVP (Enhanced Visual Prompting) predictions.
+    """A class extending DetectionPredictor for YOLOE visual prompt (VP) predictions.
 
     This class provides common functionality for YOLO models that use visual prompting, including model setup, prompt
     handling, and preprocessing transformations.
@@ -21,7 +22,7 @@ class YOLOEVPDetectPredictor(DetectionPredictor):
         visuals (torch.Tensor): The prompts rasterized against the shapes of the batch being preprocessed.
 
     Methods:
-        setup_model: Initialize the YOLO model and set it to evaluation mode.
+        setup_model: Initialize the YOLO model and skip warmup.
         set_prompts: Set the visual prompts for the model.
         is_per_image: Report whether the prompts hold one array per image.
         preprocess: Preprocess a batch of images and rasterize its visual prompts.
@@ -47,6 +48,8 @@ class YOLOEVPDetectPredictor(DetectionPredictor):
                 with class indices.
         """
         self.prompts = prompts
+        cls = prompts["cls"] if self.is_per_image(prompts) else [prompts["cls"]]
+        self.model.names = {i: f"object{i}" for i in range(max(len(np.unique(c)) for c in cls))}  # prompt classes
 
     @staticmethod
     def is_per_image(prompts: dict) -> bool:
@@ -59,21 +62,34 @@ class YOLOEVPDetectPredictor(DetectionPredictor):
     def preprocess(self, im):
         """Preprocess a batch and rasterize its visual prompts."""
         imgs = super().preprocess(im)
+        if not self.args.tile:
+            self.visuals = self._prompts_to_tensor(imgs, im)
+        return imgs
+
+    def _batch_tiles(self, batch, dataset):
+        """Extract each source's visual embeddings once before scheduling its tiles."""
+        if self.args.tile:
+            images = batch[1]
+            im = super().preprocess(images)
+            visuals = self._prompts_to_tensor(im, images)
+            embeddings = self.model(im, vpe=visuals, return_vpe=True)
+        for tile_batch, snapshot, context in super()._batch_tiles(batch, dataset):
+            if context is not None:
+                self.visuals = embeddings[[i for i, _ in context[1]]]
+            yield tile_batch, snapshot, context
+
+    def _prompts_to_tensor(self, imgs, im):
+        """Rasterize prompts into a batched tensor on the model device."""
         dst_shape = tuple(imgs.shape[2:])  # one letterboxed shape per batch, since preprocess stacks the images
         # tensor sources skip letterboxing, so their src and dst shapes are identical
         src_shapes = [dst_shape] * len(im) if isinstance(im, torch.Tensor) else [x.shape[:2] for x in im]
-        self.visuals = self._prompts_to_tensor(dst_shape, src_shapes)
-        return imgs
-
-    def _prompts_to_tensor(self, dst_shape, src_shapes):
-        """Rasterize prompts into a batched tensor on the model device."""
         bboxes, category = self.prompts.get("bboxes", None), self.prompts["cls"]
         if not self.is_per_image(self.prompts):  # one flat set, rasterized against every image in the batch
             masks = self.prompts.get("masks", None)
             visuals = [self._process_single_image(dst_shape, src, category, bboxes, masks) for src in src_shapes]
         else:
             assert len(src_shapes) == len(category) == len(bboxes), (
-                f"Expected same length for all inputs, but got {len(src_shapes)}vs{len(category)}vs{len(bboxes)}!"
+                f"Expected same length for all inputs, but got {len(src_shapes)} vs {len(category)} vs {len(bboxes)}!"
             )
             visuals = [
                 self._process_single_image(dst_shape, src, category[i], bboxes[i]) for i, src in enumerate(src_shapes)
@@ -88,10 +104,11 @@ class YOLOEVPDetectPredictor(DetectionPredictor):
             if bboxes.ndim == 1:
                 bboxes = bboxes[None, :]
             # Calculate scaling factor and adjust bounding boxes
-            gain = min(dst_shape[0] / src_shape[0], dst_shape[1] / src_shape[1])  # gain = old / new
+            gain = min(dst_shape[0] / src_shape[0], dst_shape[1] / src_shape[1])  # gain = new / old
+            top, left, _, _ = letterbox_span(dst_shape, src_shape)
             bboxes *= gain
-            bboxes[..., 0::2] += round((dst_shape[1] - round(src_shape[1] * gain)) / 2 - 0.1)
-            bboxes[..., 1::2] += round((dst_shape[0] - round(src_shape[0] * gain)) / 2 - 0.1)
+            bboxes[..., 0::2] += left
+            bboxes[..., 1::2] += top
         elif masks is not None:
             # Resize and process masks
             resized_masks = super().pre_transform(masks)
@@ -110,11 +127,12 @@ class YOLOEVPDetectPredictor(DetectionPredictor):
     def get_vpe(self, source):
         """Extract visual prompt embeddings from one source image."""
         self.setup_source(source)
-        assert len(self.dataset) == 1, "get_vpe only supports one image!"
+        assert len(self.dataset) == 1, "Expected one reference image, or a list of prompt arrays with one per image"
         for _, im0s, _ in self.dataset:
-            im = self.preprocess(im0s)
-            return self.model(im, vpe=self.visuals, return_vpe=True)
+            im = super().preprocess(im0s)
+            visuals = self._prompts_to_tensor(im, im0s)
+            return self.model(im, vpe=visuals, return_vpe=True)
 
 
 class YOLOEVPSegPredictor(YOLOEVPDetectPredictor, SegmentationPredictor):
-    """Predictor for YOLO-EVP segmentation tasks combining detection and segmentation capabilities."""
+    """Predictor for YOLOE visual prompt segmentation tasks combining detection and segmentation capabilities."""

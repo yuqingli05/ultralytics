@@ -2,10 +2,12 @@
 comments: true
 description: Learn the Ultralytics YOLO format for pose estimation datasets — COCO-Pose, COCO8-Pose, Dog-Pose, Hand Keypoints, Tiger-Pose — and how to add your own.
 keywords: pose estimation, Ultralytics, YOLO format, COCO-Pose, COCO8-Pose, Dog-Pose, Hand Keypoints, Tiger-Pose, dataset conversion, keypoints
-title: Pose Estimation Datasets
+title: "YOLO Pose Dataset Format and Keypoint Labels"
 ---
 
 # Pose Estimation Datasets Overview
+
+Each pose label combines a class ID, a bounding box, and an ordered set of keypoints. Match the keypoint count and dimensions to `kpt_shape` in your YAML. See the [label format](#ultralytics-yolo-format) and [COCO-Pose example](coco.md).
 
 ## Supported Dataset Formats
 
@@ -35,7 +37,7 @@ Format with keypoint visibility (includes visibility per point)
 <class-index> <x> <y> <width> <height> <px1> <py1> <p1-visibility> <px2> <py2> <p2-visibility> ... <pxn> <pyn> <pn-visibility>
 ```
 
-In this format, `<class-index>` is the index of the class for the object, `<x> <y> <width> <height>` are the normalized coordinates of the [bounding box](https://www.ultralytics.com/glossary/bounding-box), and `<px1> <py1> <px2> <py2> ... <pxn> <pyn>` are the normalized keypoint coordinates. The visibility channel is optional but useful for datasets that annotate occlusion.
+In this format, `<class-index>` is the index of the class for the object, `<x> <y> <width> <height>` are the normalized coordinates of the [bounding box](https://www.ultralytics.com/glossary/bounding-box), and `<px1> <py1> <px2> <py2> ... <pxn> <pyn>` are the normalized [keypoint](https://www.ultralytics.com/glossary/keypoints) coordinates. The visibility channel is optional but useful for datasets that annotate occlusion.
 
 ### Dataset YAML format
 
@@ -47,7 +49,7 @@ The Ultralytics framework uses a YAML file format to define the dataset and mode
     --8<-- "ultralytics/cfg/datasets/coco8-pose.yaml"
     ```
 
-The `train`, `val`, and `test` fields point to the training, validation, and test images. Each accepts a directory, a list of directories, or a `*.txt` file listing one image path per line (paths starting with `./` resolve relative to the `*.txt` file). A `*.txt` file is useful to train on a subset of a directory, skip unlabeled images, or combine images from multiple sources into one split.
+The `train`, `val`, and `test` fields point to the training, validation, and test images. Each accepts a directory, an image file, a list of directories or image files, or a UTF-8 `*.txt` file listing one image path per line (paths starting with `./` resolve relative to the `*.txt` file). A `*.txt` file is useful to train on a subset of a directory, skip unlabeled images, or combine images from multiple sources into one split.
 
 !!! example "Image paths as a `*.txt` file"
 
@@ -55,10 +57,11 @@ The `train`, `val`, and `test` fields point to the training, validation, and tes
 
         ```yaml
         path: datasets/coco8-pose # dataset root
-        train: train.txt # a directory, a list e.g. [images/a, images/b], or a *.txt file
+        train: train.txt # a directory, an image, a list e.g. [images/a, images/b], or a *.txt file
         val: val.txt
+        kpt_shape: [17, 3] # required for pose datasets
         names:
-          0: person
+            0: person
         ```
 
     === "train.txt"
@@ -73,7 +76,7 @@ The `train`, `val`, and `test` fields point to the training, validation, and tes
 
 (Optional) `flip_idx` maps each keypoint to its mirror image, so horizontal-flip augmentation keeps left and right consistent on symmetric skeletons such as a human body or face. For five facial landmarks indexed as [left eye, right eye, nose, left mouth, right mouth] = [0, 1, 2, 3, 4], `flip_idx` is [1, 0, 2, 4, 3]: the left-right pairs 0-1 and 3-4 swap, and the nose keeps its own index.
 
-(Optional) `kpt_oks_sigmas` sets custom per-keypoint [OKS](../../guides/yolo-performance-metrics.md) sigmas used during training and validation, e.g. `[0.26, 0.25, 0.25, ...]`. The list length must equal the number of keypoints `N` from `kpt_shape`, and every value must be positive. When omitted, the COCO 17-keypoint sigmas are used for `kpt_shape: [17, 3]` and a uniform `1/N` otherwise.
+(Optional) `kpt_oks_sigmas` sets custom per-keypoint [OKS](../../guides/yolo-performance-metrics.md) sigmas used during training and validation, e.g. `[0.026, 0.025, 0.025, ...]`. The list length must equal the number of keypoints `N` from `kpt_shape`, and every value must be positive. When omitted, the COCO 17-keypoint sigmas are used for `kpt_shape: [17, 3]` and a uniform `1/N` otherwise.
 
 ## Usage
 
@@ -114,7 +117,7 @@ This section outlines the datasets that are compatible with Ultralytics YOLO for
 
 ### COCO8-Pose
 
-- **Description**: [Ultralytics](https://www.ultralytics.com) COCO8-Pose is a small, but versatile pose estimation dataset composed of the first 8 images of the COCO train 2017 set, 4 for training and 4 for validation.
+- **Description**: [Ultralytics](https://www.ultralytics.com) COCO8-Pose is a small pose estimation dataset composed of the first 8 images of the COCO train 2017 set, 4 for training and 4 for validation.
 - **Label Format**: Same as Ultralytics YOLO format as described above, with keypoints for human poses.
 - **Number of Classes**: 1 (person).
 - **Keypoints**: 17 keypoint types including nose, eyes, ears, shoulders, elbows, wrists, hips, knees, and ankles, each with a visibility dimension.
@@ -128,7 +131,7 @@ This section outlines the datasets that are compatible with Ultralytics YOLO for
 - **Label Format**: Follows the Ultralytics YOLO format, with annotations for multiple keypoints specific to dog anatomy.
 - **Number of Classes**: 1 (dog).
 - **Keypoints**: 24 keypoints, each with a visibility dimension, tailored to dog poses such as limbs, joints, and head positions.
-- **Usage**: Ideal for training models to estimate dog poses in various scenarios, from research to [real-world applications](https://www.ultralytics.com/blog/custom-training-ultralytics-yolo11-for-dog-pose-estimation).
+- **Usage**: Ideal for training models to [estimate dog poses](https://www.ultralytics.com/blog/custom-training-ultralytics-yolo11-for-dog-pose-estimation) in various scenarios, from research to real-world applications.
 - **Additional Notes**: Source images are drawn from the [Stanford Dogs Dataset](http://vision.stanford.edu/aditya86/ImageNetDogs/).
 - [Read more about Dog-Pose](dog-pose.md)
 
@@ -138,7 +141,7 @@ This section outlines the datasets that are compatible with Ultralytics YOLO for
 - **Label Format**: Same as the Ultralytics YOLO format described above, but with 21 keypoints for a human hand and a visibility dimension.
 - **Number of Classes**: 1 (hand).
 - **Keypoints**: 21 keypoints.
-- **Usage**: Great for human hand pose estimation and [gesture recognition](https://www.ultralytics.com/blog/enhancing-hand-keypoints-estimation-with-ultralytics-yolo11).
+- **Usage**: Great for [human hand pose estimation](https://www.ultralytics.com/blog/enhancing-hand-keypoints-estimation-with-ultralytics-yolo11) and gesture recognition.
 - **Additional Notes**: Keypoint annotations are generated using [Google MediaPipe](https://developers.google.com/edge/mediapipe/solutions/vision/hand_landmarker) for consistent labeling.
 - [Read more about Hand Keypoints](hand-keypoints.md)
 
@@ -154,13 +157,13 @@ This section outlines the datasets that are compatible with Ultralytics YOLO for
 
 ### Adding your own dataset
 
-If you have your own dataset and would like to use it for training pose estimation models with Ultralytics YOLO format, ensure that it follows the format specified above under "Ultralytics YOLO format". Convert your annotations to the required format and specify the paths, number of classes, and class names in the YAML configuration file.
+If you have your own dataset and would like to use it for training pose estimation models with Ultralytics YOLO format, ensure that it follows the format specified above under "Ultralytics YOLO format". Convert your annotations to the required format and specify the paths, keypoint shape (`kpt_shape`), and class names in the YAML configuration file.
 
 To skip the conversion step entirely, [Ultralytics Platform](https://platform.ultralytics.com) lets you upload raw images, annotate keypoints in the browser, and train on the resulting dataset directly.
 
 ### Conversion Tool
 
-Ultralytics provides a convenient conversion tool to convert labels from the popular [COCO dataset](../detect/coco.md) format to YOLO format:
+Ultralytics provides a conversion tool to convert labels from the popular [COCO dataset](../detect/coco.md) format to YOLO format:
 
 !!! example
 
@@ -205,7 +208,7 @@ For the dataset details see [COCO-Pose](coco.md), and the [Train](../../modes/tr
 To add your dataset:
 
 1. Convert your annotations to the Ultralytics YOLO format.
-2. Create a YAML configuration file specifying the dataset paths, number of classes, and class names.
+2. Create a YAML configuration file specifying the dataset paths, keypoint shape (`kpt_shape`), and class names.
 3. Use the configuration file to train your model:
 
     ```python
@@ -237,4 +240,4 @@ from ultralytics.data.converter import convert_coco
 convert_coco(labels_dir="path/to/coco/annotations/", use_keypoints=True)
 ```
 
-This tool helps seamlessly integrate COCO datasets into YOLO projects. For details, refer to the [Conversion Tool](#conversion-tool) section and the [data preprocessing guide](../../guides/preprocessing-annotated-data.md).
+This [tool](#conversion-tool) lets you bring COCO-format datasets into YOLO projects.

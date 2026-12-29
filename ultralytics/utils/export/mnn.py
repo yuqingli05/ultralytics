@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from ultralytics.utils import LOGGER
+from ultralytics.utils.files import import_execstack
 
 
 def onnx2mnn(
@@ -34,7 +35,7 @@ def onnx2mnn(
     assert Path(onnx_file).exists(), f"failed to export ONNX file: {onnx_file}"
 
     check_requirements("MNN>=2.9.6")
-    import MNN
+    MNN = import_execstack("MNN", "_mnncengine*.so", "_tools*.so")
     from MNN.tools import mnnconvert
 
     LOGGER.info(f"\n{prefix} starting export with MNN {MNN.version()}...")
@@ -43,7 +44,7 @@ def onnx2mnn(
         "-f",
         "ONNX",
         "--modelFile",
-        onnx_file,
+        str(onnx_file),
         "--MNNModel",
         str(output_file),
         "--bizCode",
@@ -53,9 +54,8 @@ def onnx2mnn(
         mnn_args.extend(("--weightQuantBits", "8"))
     if quantize == 16:
         mnn_args.append("--fp16")
-    mnnconvert.convert(mnn_args)
-    # Remove scratch file created during model convert optimize
-    convert_scratch = Path(output_file).parent / ".__convert_external_data.bin"
-    if convert_scratch.exists():
-        convert_scratch.unlink()
+    try:
+        mnnconvert.convert(mnn_args)
+    finally:  # remove scratch file created during model convert optimize
+        (Path(output_file).parent / ".__convert_external_data.bin").unlink(missing_ok=True)
     return str(output_file)

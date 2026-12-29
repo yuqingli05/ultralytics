@@ -3,6 +3,7 @@
 #ifndef YOLO_INFERENCE_H_
 #define YOLO_INFERENCE_H_
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,7 +18,7 @@ namespace yolo {
 struct Config {
     std::string model_path = "yolo26n.onnx";  // OpenVINO IR (.xml) or ONNX (.onnx)
     float conf = 0.25f;                        // confidence threshold
-    float iou = 0.45f;                         // NMS IoU threshold (grid models only)
+    float iou = 0.5f;                          // NMS IoU threshold (grid models only)
     std::string device = "AUTO";               // OpenVINO device: AUTO / CPU / GPU
 };
 
@@ -36,10 +37,11 @@ class Predictor {
     std::vector<Result> predict(const cv::Mat& image, cv::Mat& semantic);
 
    private:
-    void load_names(const std::shared_ptr<ov::Model>& model);
+    bool load_names(const std::shared_ptr<ov::Model>& model);
 
     Config config_;
     int imgsz_ = 640;
+    int num_labels_ = 0;  // 0 when class names fall back to COCO (e.g. ONNX models without IR labels)
     Task task_ = Task::Detect;
     std::vector<std::string> names_;
 

@@ -1,25 +1,25 @@
 # AGENTS.md
 
-This file provides guidance to AI coding agents (Claude Code, etc.) when working with code in this repository. CLAUDE.md is a symlink to this file.
-
-Ultralytics (`ultralytics` on PyPI, AGPL-3.0) is the official Python package for YOLO-family vision models — detection, instance and semantic segmentation, classification, pose, oriented boxes, and tracking — plus training, validation, benchmarking, export to 20 deployment formats, and the `yolo` CLI. Supported floors are Python>=3.8 with PyTorch>=1.8.
+`docs/AGENTS.md` covers `docs/`; read it whenever a change touches a public Python API, because docs reference pages are generated from docstrings.
 
 ## Core Principles (CRITICAL)
 
 **Less is more. The simplest solution is the best solution.** The action hierarchy for every change: **Delete > Replace > Add**.
 
 1. **Solve at the owner**: Put behavior in the code path that owns or observes it. For fixes, never guard a symptom with a staleness check, initialization flag, skip-first-call branch, or `try/except` around broken logic; relocate the trigger and delete the wrong path. For features, extend the existing owner rather than creating a parallel abstraction.
-2. **Search and reuse first**: Search the whole repository before creating a feature, component, helper, workflow, or utility. Reuse or adapt what exists, consolidate in-scope duplication in the shared owner, and delete duplicate paths. Three similar lines beat a helper nobody else calls.
+2. **Search and reuse first**: Search the whole repository before creating a feature, component, helper, workflow, or utility. Reuse or adapt what exists, consolidate in-scope duplication in the shared owner, and delete duplicate paths. Three similar lines beat a helper nobody else calls. Never add base dependencies: use the standard library or existing ones, or lazily `check_requirements` a truly needed package where it is used.
 3. **Delete and modify existing code before creating new code**: Bugfixes are net-negative by default unless deletion and relocation are demonstrably impossible. A new file must first prove it cannot fit cleanly in an existing owner.
 4. **Keep scope minimal**: Implement only the simplest complete solution. Avoid impossible-state handling, speculative flags, compatibility shims, policy scaffolding, and unrelated cleanup. Tests are out of scope by default — rely on existing coverage and focused validation; only an uncovered, high-risk regression path justifies minimal new test code.
 5. **Ship zero-regression, production-ready changes**: Understand what you remove instead of retaining broken code as insurance. Remove unused imports, functions, types, files, and comments; run relevant cleanup checks; and thoroughly debug and validate the changed owner. Do not break existing features or workflows unless the PR intentionally removes them with evidence.
 
 **Review gate:** for every addition, the reviewer decides whether deleting or changing existing code would have fixed the problem instead — if it would, that is a blocking finding. A missing or thin PR description is never itself a finding.
 
+NEVER push to `main`. NEVER force push. Always start work in a new git worktree on a feature branch (`git fetch origin main && git worktree add <path> -b <branch> origin/main`) and open a PR — never edit the primary checkout directly, it may hold in-flight work.
+
 ## PR Review
 
 - Require a reproducible production bug or a broadly useful feature; close incorrect, niche, speculative, or AI-generated bloat.
-- Treat new arguments and PRs with more than 50 net added non-documentation code lines, counting tests and offsetting additions with deletions, as high-barrier exceptions. The PR author must strongly justify why the complete change cannot be smaller or use an existing owner, and defend how it avoids duplication and improves maintainability or scalability.
+- Treat new arguments, new dependencies, and PRs with more than 50 net added non-documentation code lines, counting tests and offsetting additions with deletions, as high-barrier exceptions. The PR author must strongly justify why the complete change cannot be smaller or use an existing owner, and defend how it avoids duplication and improves maintainability or scalability.
 - Delete mock tests, including monkeypatched platform or device state. Prefer focused validation of the real code path on real CI targets, adding only minimal regression coverage for a high-risk gap.
 - Review the full live diff independently; approvals, comments, descriptions, and green CI are supporting evidence, not proof.
 - Reject compatibility shims, duplicated helpers, dead code, unrelated cleanup, and complexity that does not pay for itself.
@@ -30,8 +30,6 @@ Ultralytics (`ultralytics` on PyPI, AGPL-3.0) is the official Python package for
 - Merge only the exact cold-reviewed live head after terminal-green checks and zero unresolved review threads.
 - Fix accepted contributions on their existing PR branches; never create replacement or follow-up PRs for review repairs.
 
-NEVER push to `main`. NEVER force push. Always start work in a new git worktree (`git worktree add`) on a feature branch and open a PR — never edit the primary checkout directly, it may hold in-flight work.
-
 ## PR Workflow
 
 After opening a PR:
@@ -40,60 +38,52 @@ After opening a PR:
 2. Review the full diff in-session against the Core Principles, performance, and the review gate above, then batch the fixes into one commit and push. After each round of bot or human commits, pull and resume the same reviewer on `<last-reviewed-sha>..HEAD` plus anything that delta could have invalidated. Repeat until the local head matches the live head.
 3. Hand off or merge only on a clean final pass: one cold full-diff review returning LGTM with no findings, on a head that is still live at merge time.
 4. Never fight other commits: Ultralytics Actions pushes auto-format and header commits, and multiple users may work on the same PR. `git pull --rebase` before pushing; never reset or revert commits you did not author.
-5. After the PR merges, clean up: remove local worktrees and branches for it, then `git checkout main && git pull`.
+5. After the PR merges, remove its local worktree and branch.
 
 ## Commands
 
 ```bash
-# Dev install (editable); tests also need export/solutions extras
-uv pip install -e ".[dev,export-base,export-openvino,solutions]"
+# Editable install matching ci.yml's Tests job; [dev] does not include ruff
+uv pip install -e ".[dev,export-base,export-openvino]" ruff
 
-# All tests with coverage, matching ci.yml's Tests job (CI also sets YOLO_AUTOINSTALL=false and drops -n auto on ARM)
-pytest -n auto --dist=loadfile --cov=ultralytics/ --cov-report=xml tests/ --export-env base
-
-# Single file / single test
-pytest tests/test_python.py
+# Tests job suite (slow tests run only with --slow); single test
+pytest -n auto --dist=loadfile tests/ --export-env base
 pytest tests/test_python.py::test_predict_img -v
 
-# Include slow tests (excluded by default in tests/conftest.py)
-pytest --slow tests/
-
-# Format and lint (source of truth: [tool.ruff] in pyproject.toml, line length 120)
+# Lint and format; [tool.ruff] in pyproject.toml (line length 120, Google docstrings) is what docs.yml enforces
 ruff format . && ruff check --fix .
 
-# Regenerate docs/en/reference/ after adding/removing/renaming public APIs (docs.yml runs this)
-python docs/build_reference.py
-
-# Prepare the complete docs tree and validate it with Zensical strict mode
-python docs/build_docs.py
-
-# Fastest end-to-end smoke test (auto-downloads yolo26n.pt, runs on 2 local asset images)
-yolo predict model=yolo26n.pt
+# Markdown with the bot's pinned Prettier: --tab-width 4 for docs/**/*.md (4-space list continuation), omit it elsewhere
+uvx --from ultralytics-actions@latest ultralytics-actions-prettier --tab-width 4 --print-width 120 --write docs/en/page.md
 ```
 
-- CI (`ci.yml`) runs tests on Python 3.13 across ubuntu-latest, macos-26, windows-latest, and ubuntu-24.04-arm, plus a floor job on Python 3.8 with torch 1.8.0.
-- `pyproject.toml` pytest `addopts` includes `--doctest-modules`, so pointing pytest at `ultralytics/` runs docstring doctests — CI only runs `tests/`, so package doctests are NOT exercised in CI.
-- `tests/test_exports.py` is partitioned by `--export-env` (env ids from `export_formats()`); omitting the flag runs ALL export formats. GPU tests live in `tests/test_cuda.py` and skip without CUDA.
+- `ci.yml` Tests: Python 3.13 on ubuntu-latest, macos-latest, windows-latest and ubuntu-26.04-arm, plus Python 3.8 with torch 1.8.0 (the supported floors) and Python 3.15 (base package only; ONNX Runtime and OpenVINO tests skipped). CI restores cached weights and datasets (`.github/actions/ci-assets`, built from `tests/cache_test_assets.py`) and sets `YOLO_AUTOINSTALL=false`.
+- `--export-env` filters `tests/test_exports.py` by the env ids of `EXPORT_ENVS` in `engine/exporter.py` and never installs anything. The IsolatedExports job builds each env with `.github/scripts/create-export-env.py --env <id>` (`--list` prints the ids). GPU tests live in `tests/test_cuda.py` and skip without CUDA.
 
-## Architecture
+## Where to look
 
-The user-facing `Model` facade in `ultralytics/engine/model.py` (`.train()`, `.val()`, `.predict()`, `.export()`, `.track()`) lazily dispatches to task-specific components through each model family's `task_map` property.
+Paths are under `ultralytics/` unless they start with `docs/` or `tests/`.
 
-- `ultralytics/engine/` — model-agnostic core: `BaseTrainer`, `BaseValidator`, `BasePredictor`, `Exporter`, and `Results`.
-- `ultralytics/models/` — families (yolo, rtdetr, sam, fastsam, nas) subclass the engine per task, e.g. `models/yolo/detect/{train,val,predict}.py`; `YOLO.__init__` morphs into `YOLOWorld`, `YOLOE`, or `RTDETR` based on the checkpoint/YAML filename.
-- `ultralytics/nn/` — `tasks.py` builds models from YAMLs (`parse_model`), `modules/` is the layer zoo referenced by name in YAMLs, `autobackend.py` gives unified inference across all export formats.
-- `ultralytics/cfg/` — `default.yaml` defines ALL train/val/predict/export args (the `overrides` dict flows through `get_cfg` everywhere), plus model/dataset/tracker YAMLs, the `yolo` CLI `entrypoint`, and arg deprecation via `_handle_deprecation`.
-- `ultralytics/data/`, `ultralytics/utils/`, `ultralytics/solutions/`, `ultralytics/trackers/` — datasets/augmentation, shared utilities and lifecycle `callbacks/` (integration loggers, excluded from coverage), end-user apps, and BoT-SORT/ByteTrack.
-- Keep export-format behavior in its module under `ultralytics/utils/export/`. Bind format-specific code onto the head at export time, as `tf_wrapper` does for `kpts_decode` and `_get_decode_boxes`, or set an attribute the head reads; do not add new `self.format` branches to `ultralytics/nn/modules/head.py`.
-
-Adding a task or family means a Trainer/Validator/Predictor triplet wired into `task_map`, a model class in `nn/tasks.py`, and a YAML in `cfg/models/`.
+- Training loop, AMP, EMA, resume, DDP → `engine/trainer.py`, `utils/torch_utils.py`, `utils/dist.py`; losses → `utils/loss.py`, `utils/tal.py`, `models/utils/loss.py` (RT-DETR), the model's `init_criterion()` in `nn/tasks.py`.
+- Wrong mAP/metrics or val output → `engine/validator.py`, `models/yolo/<task>/val.py`, `utils/metrics.py`.
+- Predict results, plotting, saving → `engine/predictor.py`, `engine/results.py`, `utils/plotting.py`; source routing → `data/build.py` `check_source`/`load_inference_source`, `data/loaders.py`; NMS/postprocess → `utils/nms.py`.
+- New or changed argument → `cfg/default.yaml`, the matching `CFG_*_KEYS` type set, `_handle_deprecation` if renaming, then `docs/en/usage/cfg.md` and the shared tables in `docs/macros/`.
+- New layer → the matching module under `nn/modules/`, exported from `nn/modules/__init__.py` and imported into `nn/tasks.py` so `parse_model` resolves it; touch `base_modules`/`repeat_modules` only if it needs channel or repeat handling.
+- New export format → `export_formats()` row plus an `EXPORT_ENVS` recipe, `export_<fmt>` method, conversion code under `utils/export/`, a runtime class in `nn/backends/` exported from `nn/backends/__init__.py` and registered in `AutoBackend._BACKEND_MAP`, then `tests/test_exports.py`.
+- New trainable YOLO task → Trainer/Validator/Predictor under `models/yolo/<task>/` wired into `task_map`, a model class with `init_criterion` in `nn/tasks.py`, a head in `nn/modules/head.py`, a YAML in `cfg/models/`, and `TASKS`, `TASK2DATA`, `TASK2CALIBRATIONDATA`, `TASK2MODEL`, `TASK2METRIC`; check `guess_model_task()`, `build_yolo_dataset()`, and the `Results` type it produces.
+- Dataset load/label/cache errors → `data/utils.py`, `data/base.py`, `data/dataset.py` (delete the stale `.cache`); augmentation → `data/augment.py`, `utils/instance.py`.
+- Download or asset failures → `utils/downloads.py`, `utils/checks.py` `check_file`.
 
 ## Conventions
 
-- Ultralytics-owned PyPI packages use `MAJOR.MINOR.PATCH` versions only; no suffixes.
-- Every Python file starts with `# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license` — Ultralytics Actions adds headers automatically; don't add or revert them manually.
-- Google-style docstrings with types in parentheses (`arg1 (int): ...`); Ruff enforces `convention = "google"` and formats docstring code blocks; the Actions bot also runs docformatter, prettier (YAML/JSON/Markdown), and codespell — expect bot commits on PR branches. Format markdown exactly as the bot does, never with unpinned defaults: `npx prettier@3.8.5 --tab-width 4 --print-width 120 --write` for `docs/**/*.md` (the documentation dialect requires 4-space list continuation; prettier's default tab width 2 breaks rendering) and the same command without `--tab-width` for markdown outside `docs/`.
-- Tests hit the live network: weights (e.g. `yolo26n.pt`) and assets auto-download from GitHub releases; shared constants (`MODEL`, `CFG`, `SOURCE`) live in `tests/__init__.py`, with `MODEL` deliberately under a "path with spaces" directory.
-- Releases: bump `__version__` in `ultralytics/__init__.py`; on push to main, `publish.yml` detects the increment, then tags, creates the GitHub release, and publishes to PyPI (gated to the ultralytics repo and glenn-jocher).
-- Docs: `docs/build_docs.py` prepares macros, references, and comparison pages before running `zensical build --strict`. Its local output intentionally omits production-owned site chrome. Production is rendered by the centralized publisher, so relative `.md` cross-file links are the correct convention in `docs/en/`.
-- Tasks and modes are listed in one canonical order everywhere — tables, navs, prose, code, and the Ultralytics Platform: `detect, segment, semantic, depth, classify, pose, obb` and `train, val, predict, export, track, benchmark`. `TASKS` and `MODES` in `ultralytics/cfg/__init__.py` are ordered tuples that define it; never introduce a different ordering.
+- Versions are `MAJOR.MINOR.PATCH`, no suffixes. Bumping `__version__` in `ultralytics/__init__.py` releases: on push to main, `publish.yml` tags, creates the GitHub release, and publishes to PyPI.
+- Ultralytics Actions adds license headers and pushes auto-format commits (`format.yml`), and `docs.yml` pushes ruff fixes and "Auto-update Ultralytics Docs Reference" commits to same-repo PR branches; don't add or revert headers by hand.
+- Google-style docstrings with types in parentheses (`arg1 (int): ...`).
+- Tasks and modes always appear in the order of the `TASKS` and `MODES` tuples in `cfg/__init__.py` (`detect, segment, semantic, depth, classify, pose, obb`; `train, val, predict, export, track, benchmark`) — in tables, navs, prose, code, and the Ultralytics Platform.
+- Precision is the single `quantize` arg and `nms` is tri-state (`None` external NMS, `True` embed NMS on export, `False` NMS-free head where supported); `_handle_deprecation` maps legacy `half`/`int8`/`end2end` onto them, so never use those in new code or docs.
+
+## Pitfalls
+
+- Tests hit the network (weights and assets download into `WEIGHTS_DIR`; `MODEL` sits under a "path with spaces" directory on purpose). Even a focused run's session cleanup (`tests/conftest.py` `pytest_sessionfinish`) deletes `bus.jpg`, `yolo26n.onnx` and `yolo26n.torchscript` from the cwd and exported models under `WEIGHTS_DIR`, so run tests from a scratch cwd. Export tests use the `isolated_model` fixture (or `isolated_model_path(tmp_path, model)`) to avoid xdist filename races.
+- pytest `addopts` includes `--doctest-modules`, but CI runs only `tests/`, so package doctests are not exercised in CI.
+- Subclass the task-neutral engine and override hooks; do not fork training or prediction loops. Keep format-specific export behavior in `utils/export/` and bind it at export time; do not add `self.format` branches to `nn/modules/head.py`. Preserve lazy imports so importing Ultralytics does not eagerly load torchvision through SAM.

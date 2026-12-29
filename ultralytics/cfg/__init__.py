@@ -1,15 +1,19 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+"""Configuration handling and command-line interface (CLI) entrypoint for Ultralytics YOLO."""
 
 from __future__ import annotations
 
 import ast
+import gc
 import os
+import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import numpy as np
 
 from ultralytics import __version__
 from ultralytics.utils import (
@@ -27,10 +31,10 @@ from ultralytics.utils import (
     SETTINGS_FILE,
     STR_OR_PATH,
     TESTS_RUNNING,
+    WINDOWS,
     YAML,
     IterableSimpleNamespace,
     checks,
-    colorstr,
     deprecation_warn,
     vscode_msg,
 )
@@ -58,6 +62,7 @@ SOLUTION_MAP = {
 # Define valid tasks and modes, ordered as they appear across the docs and Ultralytics Platform
 MODES = ("train", "val", "predict", "export", "track", "benchmark")
 TASKS = ("detect", "segment", "semantic", "depth", "classify", "pose", "obb")
+TRACK_TASKS = ("detect", "segment", "pose", "obb")  # tasks whose results carry boxes, so mode=track accepts them
 TASK2DATA = {
     "detect": "coco8.yaml",
     "segment": "coco8-seg.yaml",
@@ -133,8 +138,8 @@ SOLUTIONS_HELP_MSG = f"""
     9. Monitor parking occupancy (create JSON annotations first via Python ParkingPtsSelection)
         yolo solutions parking source="path/to/video.mp4" json_file="bounding_boxes.json"
 
-    10. Streamlit real-time webcam inference GUI
-        yolo streamlit-predict
+    10. Run live inference on a webcam, videos or images from a local web page
+        yolo solutions inference
     """
 CLI_HELP_MSG = f"""
     Arguments received: {["yolo", *ARGV[1:]]!s}. Ultralytics 'yolo' commands use the following syntax:
@@ -196,7 +201,7 @@ QUANTIZE_ALIASES = {
     "w8a32": "w8a32",
 }
 QUANTIZE_DOCS_URL = "https://docs.ultralytics.com/modes/export#quantization-options"
-QUANTIZE_VALID_VALUES = "8, 16, 32, 'int8', 'fp16', 'fp32', 'w8a8', 'w16a16', 'w8a16', or 'w8a32'"
+QUANTIZE_VALID_VALUES = "8, 16, 32, 'int8', 'fp16', 'fp32', 'w8a8', 'w16a16', 'w32a32', 'w8a16', or 'w8a32'"
 
 # Define keys for arg type checks
 CFG_FLOAT_KEYS = frozenset(
@@ -220,7 +225,7 @@ CFG_FLOAT_KEYS = frozenset(
     }
 )
 CFG_FRACTION_KEYS = frozenset(
-    {  # fractional floats use [0.0, 1.0]; dataset fraction also accepts positive counts and split pairs
+    {  # fractional floats use [0.0, 1.0] (tile_overlap <1.0); dataset fraction also accepts counts and split pairs
         "dropout",
         "lr0",
         "lrf",
@@ -247,6 +252,7 @@ CFG_FRACTION_KEYS = frozenset(
         "fraction",
         "multi_scale",
         "dlam",
+        "tile_overlap",
     }
 )
 CFG_INT_KEYS = frozenset(
@@ -262,9 +268,12 @@ CFG_INT_KEYS = frozenset(
         "line_width",
         "nbs",
         "save_period",
+        "opset",
     }
 )
-CFG_INT_MIN = {  # minimum valid values for integer arguments used as divisors, sizes or seeds
+CFG_INT_MIN = {  # minimum valid values for integer arguments used as counts, divisors, sizes or seeds
+    "epochs": 1,
+    "patience": 0,  # 0 disables early stopping
     "nbs": 1,
     "max_det": 1,
     "mask_ratio": 1,
@@ -296,8 +305,8 @@ CFG_BOOL_KEYS = frozenset(
         "augment",
         "agnostic_nms",
         "retina_masks",
+        "stream_buffer",
         "show_boxes",
-        "keras",
         "optimize",
         "dynamic",
         "simplify",
@@ -396,11 +405,18 @@ def check_cfg(cfg: dict, hard: bool = True) -> None:
 
     This function validates the types and values of configuration arguments, ensuring correctness and converting them if
     necessary. It checks for specific key types defined in global variables such as `CFG_FLOAT_KEYS`,
-    `CFG_FRACTION_KEYS`, `CFG_INT_KEYS`, and `CFG_BOOL_KEYS`.
+    `CFG_FRACTION_KEYS`, `CFG_INT_KEYS`, `CFG_BOOL_KEYS`, and `CFG_STR_KEYS`, plus the `scale`, `tile`, `compile`,
+    `amp`, and `quantize` arguments.
 
     Args:
         cfg (dict): Configuration dictionary to validate.
-        hard (bool): If True, raises exceptions for invalid types and values; if False, attempts to convert them.
+        hard (bool): If True, raise exceptions for invalid types; if False, attempt to convert them. Out-of-range values
+            raise ValueError regardless.
+
+    Raises:
+        TypeError: If a typed argument is None or, when `hard` is True, has an invalid type.
+        ValueError: If an argument value is out of its valid range, is not an accepted `amp` value, or (when `hard` is
+            True) is not an accepted `quantize` value.
 
     Examples:
         >>> config = {
@@ -415,11 +431,16 @@ def check_cfg(cfg: dict, hard: bool = True) -> None:
 
     Notes:
         - The function modifies the input dictionary in-place.
-        - None values are ignored as they may be from optional arguments.
-        - Fraction keys use [0.0, 1.0]; dataset fraction also accepts counts and [train, val, test] lists.
+        - None values are skipped for optional arguments, but raise TypeError for typed arguments whose default is not
+          None (and for `amp`).
+        - `quantize` aliases such as 'int8' or 'fp16' are canonicalized to their scheme (e.g. 8 or 16).
+        - Fraction keys use [0.0, 1.0] and tile_overlap [0.0, 1.0); dataset fraction also accepts counts and
+          [train, val, test] lists.
     """
     typed_keys = CFG_FLOAT_KEYS | CFG_FRACTION_KEYS | CFG_INT_KEYS | CFG_BOOL_KEYS | CFG_STR_KEYS | {"scale", "compile"}
     for k, v in cfg.items():
+        if isinstance(v, np.generic):  # NumPy scalars (np.arange() sweeps, Ray Tune searchers) as Python values
+            cfg[k] = v = v.item()
         if v is None and (
             k == "amp" or (DEFAULT_CFG_DICT.get(k) is not None and k in typed_keys and k != "auto_augment")
         ):
@@ -434,13 +455,11 @@ def check_cfg(cfg: dict, hard: bool = True) -> None:
                 cfg[k] = float(v)
             elif k == "scale":
                 if isinstance(v, (list, tuple)):
-                    if len(v) != 2 or not all(isinstance(x, (int, float)) for x in v):
-                        if hard:
-                            raise TypeError(
-                                f"'{k}={v}' is of invalid type {type(v).__name__}. "
-                                f"Valid '{k}' types are int, float, or a tuple/list of two floats (i.e. '{k}=(0.5, 2.0)')"
-                            )
-                        continue
+                    if hard and (len(v) != 2 or not all(isinstance(x, FLOAT_OR_INT) for x in v)):
+                        raise TypeError(
+                            f"'{k}={v}' is of invalid type {type(v).__name__}. "
+                            f"Valid '{k}' types are int, float, or a tuple/list of two floats (i.e. '{k}=(0.5, 2.0)')"
+                        )
                     continue
                 elif not isinstance(v, FLOAT_OR_INT):
                     if hard:
@@ -470,14 +489,16 @@ def check_cfg(cfg: dict, hard: bool = True) -> None:
                             f"Valid '{k}' types are int (i.e. '{k}=0') or float (i.e. '{k}=0.5')"
                         )
                     cfg[k] = v = float(v)
-                valid = 0.0 <= v <= 1.0 or (k == "fraction" and isinstance(v, int) and v > 1)
-                if not valid or (k == "fraction" and v == 0.0):
-                    raise ValueError(f"'{k}={v}' invalid. Use integer count >1 or ratio (0, 1] for fraction.")
-                if k == "fraction" and v == 1:
-                    cfg[k] = 1.0
+                if k == "fraction":
+                    if not (0.0 < v <= 1.0 or (isinstance(v, int) and v > 1)):
+                        raise ValueError(f"'{k}={v}' invalid. Use integer count >1 or ratio (0, 1] for fraction.")
+                    if v == 1:
+                        cfg[k] = 1.0
+                elif not (0.0 <= v <= 1.0) or (k == "tile_overlap" and v == 1):  # overlap 1.0 never advances a tile
+                    raise ValueError(f"'{k}={v}' is invalid. Valid values are 0.0 to {'<' * (k == 'tile_overlap')}1.0.")
             elif k in CFG_INT_KEYS:
                 if not isinstance(v, int):
-                    if hard:
+                    if hard and not (isinstance(v, float) and v.is_integer()):  # integral floats, i.e. 'epochs=1e2'
                         raise TypeError(
                             f"'{k}={v}' is of invalid type {type(v).__name__}. '{k}' must be an int (i.e. '{k}=8')"
                         )
@@ -495,6 +516,10 @@ def check_cfg(cfg: dict, hard: bool = True) -> None:
                 if hard:
                     raise TypeError(f"'{k}={v}' is of invalid type {type(v).__name__}. '{k}' must be a str.")
                 cfg[k] = str(v)
+            elif k == "tile" and not isinstance(v, bool):
+                s = [v, v] if isinstance(v, int) else v
+                if not (isinstance(s, (list, tuple)) and len(s) == 2 and all(isinstance(x, int) and x > 0 for x in s)):
+                    raise ValueError(f"'{k}={v}' is invalid. Valid '{k}' values are False, True, an int or [h, w] > 0.")
             elif k == "compile" and not isinstance(v, (bool, str)):  # False=off, True="default", or a mode string
                 if hard:
                     raise TypeError(
@@ -565,15 +590,19 @@ def _handle_deprecation(custom: dict) -> dict:
     Returns:
         (dict): Updated configuration dictionary with deprecated keys replaced.
 
+    Raises:
+        TypeError: If the deprecated 'end2end' key is set to a non-bool value.
+
     Examples:
-        >>> custom_config = {"boxes": True, "hide_labels": "False", "line_thickness": 2}
+        >>> custom_config = {"boxes": True, "hide_labels": True, "line_thickness": 2}
         >>> _handle_deprecation(custom_config)
         {'show_boxes': True, 'show_labels': False, 'line_width': 2}
 
     Notes:
         This function modifies the input dictionary in-place, replacing deprecated keys with their current
         equivalents. It also handles value conversions where necessary, such as inverting boolean values for
-        'hide_labels' and 'hide_conf'.
+        'hide_labels' and 'hide_conf', mapping 'end2end' onto 'nms', and mapping 'int8'/'half' onto 'quantize'.
+        Removed keys ('label_smoothing', 'save_hybrid', 'crop_fraction', 'keras') are dropped with a warning.
     """
     deprecated_mappings = {
         "boxes": ("show_boxes", lambda v: v),
@@ -581,7 +610,7 @@ def _handle_deprecation(custom: dict) -> dict:
         "hide_conf": ("show_conf", lambda v: not bool(v)),
         "line_thickness": ("line_width", lambda v: v),
     }
-    removed_keys = {"label_smoothing", "save_hybrid", "crop_fraction"}
+    removed_keys = {"label_smoothing", "save_hybrid", "crop_fraction", "keras"}
 
     if "end2end" in custom:
         end2end = custom.pop("end2end")
@@ -602,6 +631,12 @@ def _handle_deprecation(custom: dict) -> dict:
         custom["quantize"] = 8 if int8_on else 16 if half_on else None  # False/0 clears precision back to FP32
         deprecation_warn("int8" if int8 is not None else "half", "quantize")
 
+    device = str(custom.get("device"))
+    if device.lower().startswith("intel:"):  # OpenVINO and LiteRT take PyTorch device names, 'xpu' is the Intel GPU
+        name = device[6:].lower()
+        custom["device"] = None if name == "auto" else name.replace("gpu", "xpu").replace(".", ":")
+        deprecation_warn(f"device={device}", f"device={custom['device']}")
+
     for old_key, (new_key, transform) in deprecated_mappings.items():
         if old_key not in custom:
             continue
@@ -620,14 +655,17 @@ def _handle_deprecation(custom: dict) -> dict:
 def check_dict_alignment(
     base: dict, custom: dict, e: Exception | None = None, allowed_custom_keys: set | None = None
 ) -> None:
-    """Check alignment between custom and base configuration dictionaries, handling deprecated keys and providing error
-    messages for mismatched keys.
+    """Check alignment between custom and base configuration dictionaries.
+
+    Deprecated keys in `custom` are handled first, and error messages with suggested corrections are provided for
+    mismatched keys.
 
     Args:
         base (dict): The base configuration dictionary containing valid keys.
         custom (dict): The custom configuration dictionary to be checked for alignment.
         e (Exception | None): Optional error instance passed by the calling function.
         allowed_custom_keys (set | None): Optional set of additional keys that are allowed in the custom dictionary.
+            Defaults to {'augmentations', 'save_dir'} if None.
 
     Raises:
         SyntaxError: If mismatched keys are found between the custom and base dictionaries.
@@ -644,7 +682,7 @@ def check_dict_alignment(
     Notes:
         - Suggests corrections for mismatched keys based on similarity to valid keys.
         - Automatically replaces deprecated keys in the custom configuration with updated equivalents.
-        - Prints detailed error messages for each mismatched key to help users correct their configurations.
+        - Logs the CLI help message and raises a SyntaxError describing each mismatched key.
     """
     custom = _handle_deprecation(custom)
     base_keys, custom_keys = (frozenset(x.keys()) for x in (base, custom))
@@ -659,8 +697,9 @@ def check_dict_alignment(
             matches = get_close_matches(x, base_keys)  # key list
             matches = [f"{k}={base[k]}" if base.get(k) is not None else k for k in matches]
             match_str = f"Similar arguments are i.e. {matches}." if matches else ""
-            string += f"'{colorstr('red', 'bold', x)}' is not a valid YOLO argument. {match_str}\n"
-        raise SyntaxError(string + CLI_HELP_MSG) from e
+            string += f"'{x}' is not a valid YOLO argument. {match_str}\n"
+        LOGGER.info(CLI_HELP_MSG)
+        raise SyntaxError(string) from e
 
 
 def merge_equals_args(args: list[str]) -> list[str]:
@@ -679,13 +718,16 @@ def merge_equals_args(args: list[str]) -> list[str]:
         (list[str]): A list of strings where the arguments around isolated '=' are merged and fragments with brackets
             are joined.
 
+    Raises:
+        SyntaxError: If an argument has an unmatched '[' or ']' bracket, which would fuse every later argument into it.
+
     Examples:
-        >>> args = ["arg1", "=", "value", "arg2=", "value2", "arg3", "=value3", "imgsz=[3,", "640,", "640]"]
+        >>> args = ["arg1", "=", "value", "arg2=", "value2", "arg3", "=value3", "imgsz", "=", "[3,", "640,", "640]"]
         >>> merge_equals_args(args)
         ['arg1=value', 'arg2=value2', 'arg3=value3', 'imgsz=[3,640,640]']
     """
     new_args = []
-    current = ""
+    current = []
     depth = 0
 
     i = 0
@@ -694,36 +736,39 @@ def merge_equals_args(args: list[str]) -> list[str]:
 
         # Handle equals sign merging
         if arg == "=" and 0 < i < len(args) - 1:  # merge ['arg', '=', 'val']
-            new_args[-1] += f"={args[i + 1]}"
-            i += 2
-            continue
-        elif arg.endswith("=") and i < len(args) - 1 and "=" not in args[i + 1]:  # merge ['arg=', 'val']
-            new_args.append(f"{arg}{args[i + 1]}")
-            i += 2
-            continue
-        elif arg.startswith("=") and i > 0:  # merge ['arg', '=val']
-            new_args[-1] += arg
+            arg = f"{new_args.pop()}={args[i + 1]}"
             i += 1
-            continue
+        elif arg.endswith("=") and i < len(args) - 1 and "=" not in args[i + 1]:  # merge ['arg=', 'val']
+            arg += args[i + 1]
+            i += 1
+        elif arg.startswith("=") and i > 0:  # merge ['arg', '=val']
+            arg = new_args.pop() + arg
 
         # Handle bracket joining
         depth += arg.count("[") - arg.count("]")
-        current += arg
+        current.append(arg)
         if depth == 0:
-            new_args.append(current)
-            current = ""
+            new_args.append("".join(current))
+            current = []
 
         i += 1
 
-    # Append any remaining current string
     if current:
-        new_args.append(current)
+        raise SyntaxError(f"'{current[0]}' has an unmatched '[' or ']' bracket.")
 
     return new_args
 
 
 def handle_yolo_login(args: list[str]) -> None:
-    """Log in to Ultralytics Platform with an API key or remove the saved key."""
+    """Log in to Ultralytics Platform with an API key or remove the saved key.
+
+    Args:
+        args (list[str]): CLI arguments, either ['logout'] or ['login', API_KEY]. If the key is missing, instructions
+            for obtaining one are logged.
+
+    Raises:
+        SystemExit: If the API key is invalid or the authentication request fails.
+    """
     if args[0] == "logout":
         SETTINGS["api_key"] = ""
         LOGGER.info("Logged out ✅. To log in again, use 'yolo login API_KEY'.")
@@ -769,9 +814,9 @@ def handle_yolo_settings(args: list[str]) -> None:
         - The function will check for alignment between the provided settings and the existing ones.
         - After processing, the updated settings will be displayed.
         - For more information on handling YOLO settings, visit:
-          https://docs.ultralytics.com/quickstart#ultralytics-settings
+          https://docs.ultralytics.com/usage/settings
     """
-    url = "https://docs.ultralytics.com/quickstart#ultralytics-settings"  # help URL
+    url = "https://docs.ultralytics.com/usage/settings"  # help URL
     try:
         if any(args):
             if args[0] == "reset":
@@ -804,7 +849,7 @@ def handle_yolo_solutions(args: list[str]) -> None:
         Run analytics with custom configuration:
         >>> handle_yolo_solutions(["analytics", "conf=0.25", "source=path/to/video.mp4"])
 
-        Run inference with custom configuration, requires Streamlit version 1.29.0 or higher.
+        Serve the live inference web page with a custom model:
         >>> handle_yolo_solutions(["inference", "model=yolo26n.pt"])
 
     Notes:
@@ -816,8 +861,7 @@ def handle_yolo_solutions(args: list[str]) -> None:
         - Video processing can be interrupted by pressing 'q'
         - Processes video frames sequentially and saves output in .avi format
         - If no source is specified, downloads and uses a default sample video
-        - The inference solution will be launched using the 'streamlit run' command.
-        - The Streamlit app file is located in the Ultralytics package directory.
+        - The inference solution serves a local web page until interrupted with CTRL+C
     """
     from ultralytics.solutions.config import SolutionConfig
 
@@ -854,19 +898,12 @@ def handle_yolo_solutions(args: list[str]) -> None:
         solution_name = "count"  # Default for invalid solution
 
     if solution_name == "inference":
-        checks.check_requirements("streamlit>=1.29.0")
-        LOGGER.info("💡 Loading Ultralytics live inference app...")
-        subprocess.run(
-            [  # Run subprocess with Streamlit custom argument
-                "streamlit",
-                "run",
-                str(ROOT / "solutions/streamlit_inference.py"),
-                "--server.headless",
-                "true",
-                overrides.pop("model", "yolo26n.pt"),
-            ],
-            check=False,
-        )
+        from ultralytics import solutions
+
+        supported = {"model", "imgsz", "conf", "iou"}
+        if ignored := sorted(set(overrides) - supported):
+            LOGGER.warning(f"'yolo solutions inference' only supports model, imgsz, conf and iou; ignoring {ignored}.")
+        solutions.Inference(**{k: v for k, v in overrides.items() if k in supported}).inference()
     else:
         import cv2  # Only needed for cap and vw functionality
 
@@ -875,13 +912,16 @@ def handle_yolo_solutions(args: list[str]) -> None:
         solution = getattr(solutions, SOLUTION_MAP[solution_name])(is_cli=True, **overrides)  # class i.e. ObjectCounter
 
         cap = cv2.VideoCapture(solution.CFG["source"])  # read the video file
+        vw = None
         if solution_name != "crop":
             # extract width, height and fps of the video file, create save directory and initialize video writer
-            w, h, fps = (
-                int(cap.get(x)) for x in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT, cv2.CAP_PROP_FPS)
-            )
-            if solution_name == "analytics":  # analytical graphs follow fixed shape for output i.e w=1280, h=720
-                w, h = 1280, 720
+            w, h = (round(cap.get(x)) for x in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            fps = fps if 0 < fps < 1000 else 30  # 30 FPS fallback for 0, nan and 90 kHz RTP clock rates
+            if solution_name == "speed" and "fps" not in overrides:
+                solution.fps = fps
+            if solution_name == "analytics":  # output frames are the chart canvas, not the source video
+                w, h = solution.size
             save_dir = get_save_dir(SimpleNamespace(task="solutions", name="exp", exist_ok=False, project=None))
             save_dir.mkdir(parents=True, exist_ok=True)  # create the output directory i.e. runs/solutions/exp
             vw = cv2.VideoWriter(str(save_dir / f"{solution_name}.avi"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
@@ -899,6 +939,8 @@ def handle_yolo_solutions(args: list[str]) -> None:
                     break
         finally:
             cap.release()
+            if vw is not None:
+                vw.release()
 
 
 def parse_key_value_pair(pair: str = "key=value") -> tuple:
@@ -909,7 +951,7 @@ def parse_key_value_pair(pair: str = "key=value") -> tuple:
 
     Returns:
         key (str): The parsed key.
-        value (str): The parsed value.
+        value (Any): The parsed value, converted with `smart_value` except run name and project paths, kept verbatim.
 
     Raises:
         AssertionError: If the value is missing or empty.
@@ -931,7 +973,7 @@ def parse_key_value_pair(pair: str = "key=value") -> tuple:
     k, v = pair.split("=", 1)  # split on first '=' sign
     k, v = k.strip(), v.strip()  # remove spaces
     assert v, f"missing '{k}' value"
-    return k, smart_value(v)
+    return k, v if k in {"name", "project"} and v.lower() != "none" else smart_value(v)
 
 
 def smart_value(v: str) -> Any:
@@ -944,8 +986,9 @@ def smart_value(v: str) -> Any:
         v (str): The string representation of the value to be converted.
 
     Returns:
-        (Any): The converted value. The type can be None, bool, int, float, or the original string if no conversion is
-            applicable.
+        (Any): The converted value. The type can be None, bool, any Python literal (e.g. int, float, list, tuple), an
+            int/float constant of an imported module (e.g. 'cv2.COLORMAP_PARULA'), or the original string if no
+            conversion is applicable.
 
     Examples:
         >>> smart_value("42")
@@ -962,6 +1005,7 @@ def smart_value(v: str) -> Any:
     Notes:
         - The function uses a case-insensitive comparison for boolean and None values.
         - For other types, it attempts to use Python's ast.literal_eval() function for safe evaluation.
+        - Otherwise, 'module.CONSTANT' strings resolve to numeric constants of already-imported modules.
         - If no conversion is possible, the original string is returned.
     """
     v_lower = v.lower()
@@ -973,7 +1017,8 @@ def smart_value(v: str) -> Any:
         return False
     else:
         try:
-            return ast.literal_eval(v)
+            # Windows paths: backslashes are separators, not escapes, unless doubled after the first two characters
+            return ast.literal_eval(v.replace("\\", "\\\\") if WINDOWS and "\\\\" not in v[2:] else v)
         except Exception:
             name, _, attr = v.rpartition(".")
             if (module := sys.modules.get(name)) and attr.isupper():
@@ -990,17 +1035,18 @@ def entrypoint(debug: str = "") -> None:
     the corresponding tasks such as training, validation, prediction, exporting models, and more.
 
     Args:
-        debug (str): Space-separated string of command-line arguments for debugging purposes.
+        debug (str): Space-separated command-line string for debugging, including the leading program name (e.g.
+            'yolo'), which is skipped like sys.argv[0].
 
     Examples:
         Train a detection model for 10 epochs with an initial learning_rate of 0.01:
-        >>> entrypoint("train data=coco8.yaml model=yolo26n.pt epochs=10 lr0=0.01")
+        >>> entrypoint("yolo train data=coco8.yaml model=yolo26n.pt epochs=10 lr0=0.01")
 
         Predict a YouTube video using a pretrained segmentation model at image size 320:
-        >>> entrypoint("predict model=yolo26n-seg.pt source='https://youtu.be/LNwODJXcvt4' imgsz=320")
+        >>> entrypoint("yolo predict model=yolo26n-seg.pt source='https://youtu.be/LNwODJXcvt4' imgsz=320")
 
         Validate a pretrained detection model at batch-size 1 and image size 640:
-        >>> entrypoint("val model=yolo26n.pt data=coco8.yaml batch=1 imgsz=640")
+        >>> entrypoint("yolo val model=yolo26n.pt data=coco8.yaml batch=1 imgsz=640")
 
     Notes:
         - If no arguments are passed, the function will display the usage help message.
@@ -1023,7 +1069,7 @@ def entrypoint(debug: str = "") -> None:
         "solutions": lambda: handle_yolo_solutions(args[1:]),
         "help": lambda: LOGGER.info(CLI_HELP_MSG),
     }
-    full_args_dict = {**DEFAULT_CFG_DICT, **{k: None for k in TASKS}, **{k: None for k in MODES}, **special}
+    full_args_dict = {**DEFAULT_CFG_DICT, **dict.fromkeys((*TASKS, *MODES, *special))}
 
     # Define common misuses of special commands, i.e. -h, -help, --help
     special.update({k[0]: v for k, v in special.items()})  # singular
@@ -1038,6 +1084,11 @@ def entrypoint(debug: str = "") -> None:
         if a.endswith(","):
             LOGGER.warning(f"argument '{a}' does not require trailing comma ',', updating to '{a[:-1]}'.")
             a = a[:-1]
+        if m := re.search(r"=\{([A-Za-z_][\w./-]*)\}$", a):  # i.e. 'data={path}' from a notebook with 'path' undefined
+            raise SyntaxError(
+                f"'{a}' is an unfilled placeholder. Notebooks only replace it once the Python variable '{m[1]}' is "
+                f"defined, so run the cell that defines it first or pass the value directly."
+            )
         if "=" in a:
             try:
                 k, v = parse_key_value_pair(a)
@@ -1065,7 +1116,7 @@ def entrypoint(debug: str = "") -> None:
             overrides[a] = True  # bare boolean flags whose defaults are missing or None
         elif a in DEFAULT_CFG_DICT:
             raise SyntaxError(
-                f"'{colorstr('red', 'bold', a)}' is a valid YOLO argument but is missing an '=' sign "
+                f"'{a}' is a valid YOLO argument but is missing an '=' sign "
                 f"to set its value, i.e. try '{a}={DEFAULT_CFG_DICT[a]}'\n{CLI_HELP_MSG}"
             )
         else:
@@ -1080,7 +1131,8 @@ def entrypoint(debug: str = "") -> None:
         mode = DEFAULT_CFG.mode or "predict"
         LOGGER.warning(f"'mode' argument is missing. Valid modes are {list(MODES)}. Using default 'mode={mode}'.")
     elif mode not in MODES:
-        raise ValueError(f"Invalid 'mode={mode}'. Valid modes are {list(MODES)}.\n{CLI_HELP_MSG}")
+        fix = f" Run 'yolo {mode}'." if str(mode) in special else f" Use 'task={mode}'." if mode in TASKS else ""
+        raise ValueError(f"Invalid 'mode={mode}'. Valid modes are {list(MODES)}.{fix}\n{CLI_HELP_MSG}")
 
     # Task
     task = overrides.pop("task", None)
@@ -1111,15 +1163,15 @@ def entrypoint(debug: str = "") -> None:
         from ultralytics import FastSAM
 
         model = FastSAM(model)
-    elif "sam_" in stem or "sam2_" in stem or "sam2.1_" in stem:
+    elif any(k in stem for k in ("sam_", "sam2_", "sam2.1_", "sam3", "mobile_sam")):
         from ultralytics import SAM
 
         model = SAM(model)
     else:
-        from ultralytics import YOLO
+        from ultralytics import YOLO, YOLOE, YOLOWorld
 
         model = YOLO(model, task=task)
-        if "yoloe" in stem or "world" in stem:
+        if isinstance(model, (YOLOE, YOLOWorld)):
             cls_list = overrides.get("classes", DEFAULT_CFG.classes)
             if isinstance(cls_list, str):  # text prompts, i.e. "person, bus" -> ['person', 'bus']
                 model.set_classes([c.strip() for c in overrides.pop("classes", cls_list).split(",")])
@@ -1138,16 +1190,17 @@ def entrypoint(debug: str = "") -> None:
             "https://ultralytics.com/images/boats.jpg" if task == "obb" else DEFAULT_CFG.source or ASSETS
         )
         LOGGER.warning(f"'source' argument is missing. Using default 'source={overrides['source']}'.")
-    elif mode in {"train", "val"}:
+    elif mode == "train":  # val resolves a missing 'data' in Model.val()
         if overrides.get("data") is None and not overrides.get("resume"):
             overrides["data"] = DEFAULT_CFG.data or TASK2DATA.get(task or DEFAULT_CFG.task, DEFAULT_CFG.data)
             LOGGER.warning(f"'data' argument is missing. Using default 'data={overrides['data']}'.")
-    elif mode == "export":
-        if "format" not in overrides:
-            overrides["format"] = DEFAULT_CFG.format or "torchscript"
-            LOGGER.warning(f"'format' argument is missing. Using default 'format={overrides['format']}'.")
+    elif mode == "export" and "format" not in overrides:
+        overrides["format"] = DEFAULT_CFG.format or "torchscript"
+        LOGGER.warning(f"'format' argument is missing. Using default 'format={overrides['format']}'.")
 
     # Run command in python
+    if not debug:  # the console process ends with this command: keep its import-time objects out of every collection
+        gc.freeze()
     getattr(model, mode)(**overrides)  # default args from model
 
     # Show help
